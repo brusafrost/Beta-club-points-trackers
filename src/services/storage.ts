@@ -1713,9 +1713,9 @@ export class BetaStorage {
             maximum: 1
           })
         ));
-        const memberIds = [...new Set(plan.approvals.map(approval => approval.memberId))];
+        const memberIds = Array.from(new Set<string>(plan.approvals.map(approval => approval.memberId)));
         const memberSnapshots = await Promise.all(memberIds.map(memberId =>
-          trackedTransactionGet(transaction, doc(db, 'members', memberId), {
+          trackedTransactionGet<Member>(transaction, doc(db, 'members', memberId), {
             file: 'storage.ts',
             functionName: 'batchApproveAllPending',
             collection: 'members',
@@ -1725,8 +1725,8 @@ export class BetaStorage {
         const currentMembers = memberSnapshots
           .filter(snapshot => snapshot.exists())
           .map(snapshot => ({ ...snapshot.data(), id: snapshot.id } as Member));
-        const currentMembersById = new Map(currentMembers.map(member => [member.id, member]));
-        const totals = new Map(currentMembers.map(member => [member.id, Number(member.totalPoints) || 0]));
+        const currentMembersById = new Map<string, Member>(currentMembers.map(member => [member.id, member]));
+        const totals = new Map<string, number>(currentMembers.map(member => [member.id, Number(member.totalPoints) || 0]));
         const approvals: Array<{ submission: Submission; points: number; activityType?: Submission['activityType'] }> = [];
         let capped = 0;
         plan.approvals.forEach((approval, index) => {
@@ -1765,7 +1765,7 @@ export class BetaStorage {
         });
       });
       const oldMembers = localMembers.filter(member => result.updatedMembers.some(updated => updated.id === member.id));
-      const updatedById = new Map(result.updatedMembers.map(member => [member.id, member]));
+      const updatedById = new Map<string, Member>(result.updatedMembers.map(member => [member.id, member]));
       localMembers = localMembers.map(member => updatedById.get(member.id) || member);
       applyLocalPublicDirectoryChanges(oldMembers, result.updatedMembers);
       result.updatedMembers.forEach(member => {

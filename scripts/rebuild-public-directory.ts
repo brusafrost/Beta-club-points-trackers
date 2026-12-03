@@ -1,4 +1,4 @@
-import { collection, connectFirestoreEmulator, doc, documentId, getDoc, getDocs, limit, orderBy, query, startAfter, writeBatch, type Firestore, type QueryDocumentSnapshot } from 'firebase/firestore';
+import { collection, connectFirestoreEmulator, doc, documentId, getDoc, getDocs, limit, orderBy, query, startAfter, writeBatch, type DocumentSnapshot, type Firestore, type QueryDocumentSnapshot } from 'firebase/firestore';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { db } from '../src/firebase';
@@ -9,10 +9,73 @@ const PROJECT_ID = 'compact-plexus-clcf1';
 const PAGE_SIZE = 100;
 const METADATA_ID = '_metadata';
 
+async function verifyExistingPublicDirectory(
+  database: Firestore,
+  metadataSnapshot: DocumentSnapshot
+): Promise<number> {
+  const metadata = metadataSnapshot.data();
+  const issues: string[] = [];
+  if (metadata?.version !== PUBLIC_DIRECTORY_VERSION) {
+    issues.push(`metadata version must be ${PUBLIC_DIRECTORY_VERSION}`);
+  }
+  if (typeof metadata?.rebuildId !== 'string' || metadata.rebuildId.length === 0) {
+    issues.push('metadata rebuildId must be a non-empty string');
+  }
+  if (!Number.isInteger(metadata?.memberCount) || metadata.memberCount < 0) {
+    issues.push('metadata memberCount must be a non-negative integer');
+  }
+
+  const summaries = await Promise.all(PUBLIC_DIRECTORY_BUCKETS.map(async bucket => ({
+    bucket,
+    snapshot: await getDoc(doc(database, 'publicDirectory', `grade-${bucket}`))
+  })));
+  const seenMemberIds = new Set<string>();
+  let totalMembers = 0;
+  for (const { bucket, snapshot } of summaries) {
+    if (!snapshot.exists()) {
+      issues.push(`grade-${bucket} document is missing`);
+      continue;
+    }
+    const summary = snapshot.data();
+    if (summary.version !== PUBLIC_DIRECTORY_VERSION) {
+      issues.push(`grade-${bucket} version must be ${PUBLIC_DIRECTORY_VERSION}`);
+    }
+    if (summary.rebuildId !== metadata?.rebuildId) {
+      issues.push(`grade-${bucket} rebuildId does not match metadata`);
+    }
+    if (!Array.isArray(summary.members)) {
+      issues.push(`grade-${bucket} members must be an array`);
+      continue;
+    }
+    totalMembers += summary.members.length;
+    for (const entry of summary.members) {
+      if (!entry || typeof entry.id !== 'string' || entry.id.length === 0) {
+        issues.push(`grade-${bucket} contains a member without a valid ID`);
+        continue;
+      }
+      if (seenMemberIds.has(entry.id)) {
+        issues.push(`duplicate member ID ${entry.id} appears in public directory summaries`);
+      } else {
+        seenMemberIds.add(entry.id);
+      }
+    }
+  }
+  if (Number.isInteger(metadata?.memberCount) && totalMembers !== metadata.memberCount) {
+    issues.push(`summary member count ${totalMembers} does not match metadata memberCount ${metadata.memberCount}`);
+  }
+  if (issues.length > 0) {
+    throw new Error(`Public directory integrity verification failed: ${issues.join('; ')}.`);
+  }
+  return metadata!.memberCount as number;
+}
+
 export async function rebuildPublicDirectory(database: Firestore): Promise<{ memberCount: number; alreadyBuilt: boolean; partitionSizes: Record<string, { count: number; bytes: number }> }> {
   const metadataRef = doc(database, 'publicDirectory', METADATA_ID);
   const existingMetadata = await getDoc(metadataRef);
-  if (existingMetadata.exists()) return { memberCount: Number(existingMetadata.data().memberCount) || 0, alreadyBuilt: true, partitionSizes: {} };
+  if (existingMetadata.exists()) {
+    const memberCount = await verifyExistingPublicDirectory(database, existingMetadata);
+    return { memberCount, alreadyBuilt: true, partitionSizes: {} };
+  }
 
   const members: Member[] = [];
   let cursor: QueryDocumentSnapshot | null = null;

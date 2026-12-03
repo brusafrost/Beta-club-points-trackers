@@ -80,6 +80,51 @@ const transcriptRefs = Array.from({ length: 8 }, (_, index) =>
   doc(db, 'oldTranscriptEntries', `history-transcript-${unique}-${String(index).padStart(3, '0')}`)
 );
 const unrelatedSubmissionRef = doc(db, 'submissions', `history-unrelated-${unique}`);
+const directoryMetadataRef = doc(db, 'publicDirectory', '_metadata');
+const directorySummaryRefs = PUBLIC_DIRECTORY_BUCKETS.map(bucket =>
+  doc(db, 'publicDirectory', `grade-${bucket}`)
+);
+
+async function restoreDirectoryDocuments(
+  metadata: Record<string, unknown>,
+  summaries: Array<Record<string, unknown>>
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.set(directoryMetadataRef, metadata);
+  directorySummaryRefs.forEach((reference, index) => batch.set(reference, summaries[index]));
+  await batch.commit();
+}
+
+async function assertExistingDirectoryRejected(
+  label: string,
+  mutate: (metadata: Record<string, unknown>, summaries: Array<Record<string, unknown>>) => {
+    metadata: Record<string, unknown>;
+    summaries: Array<Record<string, unknown> | null>;
+  },
+  expectedDiagnostic: RegExp
+): Promise<void> {
+  const metadata = (await getDoc(directoryMetadataRef)).data() as Record<string, unknown>;
+  const summaries = await Promise.all(directorySummaryRefs.map(async reference =>
+    (await getDoc(reference)).data() as Record<string, unknown>
+  ));
+  const corrupted = mutate(metadata, summaries);
+  const batch = writeBatch(db);
+  batch.set(directoryMetadataRef, corrupted.metadata);
+  directorySummaryRefs.forEach((reference, index) => {
+    const summary = corrupted.summaries[index];
+    if (summary) batch.set(reference, summary);
+    else batch.delete(reference);
+  });
+  await batch.commit();
+  await assert.rejects(rebuildPublicDirectory(db), expectedDiagnostic, label);
+  assert.deepEqual((await getDoc(directoryMetadataRef)).data(), corrupted.metadata, `${label}: verification must not replace metadata`);
+  const actualSummaries = await Promise.all(directorySummaryRefs.map(async reference => {
+    const snapshot = await getDoc(reference);
+    return snapshot.exists() ? snapshot.data() : null;
+  }));
+  assert.deepEqual(actualSummaries, corrupted.summaries, `${label}: verification must not replace or recreate summaries`);
+  await restoreDirectoryDocuments(metadata, summaries);
+}
 
 async function seedData(): Promise<void> {
   for (let offset = 0; offset < sampleMembers.length; offset += 400) {
@@ -154,6 +199,75 @@ async function run(): Promise<void> {
     assert.ok(Object.values(rebuild.partitionSizes).every(partition => partition.bytes < 900_000));
     const secondRebuild = await rebuildPublicDirectory(db);
     assert.equal(secondRebuild.alreadyBuilt, true, 'the one-time rebuild should be a no-write operation on repeat');
+    const originalMetadata = (await getDoc(directoryMetadataRef)).data() as Record<string, unknown>;
+    const originalSummaries = await Promise.all(directorySummaryRefs.map(async reference =>
+      (await getDoc(reference)).data() as Record<string, unknown>
+    ));
+    await assertExistingDirectoryRejected(
+      'metadata version mismatch must not be treated as a successful no-op',
+      metadata => ({ metadata: { ...metadata, version: -1 }, summaries: originalSummaries }),
+      /metadata version/
+    );
+    await assertExistingDirectoryRejected(
+      'missing rebuildId must be rejected',
+      metadata => ({ metadata: { ...metadata, rebuildId: '' }, summaries: originalSummaries }),
+      /metadata rebuildId/
+    );
+    await assertExistingDirectoryRejected(
+      'invalid memberCount must be rejected',
+      metadata => ({ metadata: { ...metadata, memberCount: -1 }, summaries: originalSummaries }),
+      /metadata memberCount/
+    );
+    await assertExistingDirectoryRejected(
+      'missing grade summary must be rejected without being recreated',
+      (metadata, summaries) => ({ metadata, summaries: summaries.map((summary, index) => index === 0 ? null : summary) }),
+      /grade-.* document is missing/
+    );
+    await assertExistingDirectoryRejected(
+      'grade version mismatch must be rejected',
+      (metadata, summaries) => ({
+        metadata,
+        summaries: summaries.map((summary, index) => index === 0 ? { ...summary, version: -1 } : summary)
+      }),
+      /grade-.* version/
+    );
+    await assertExistingDirectoryRejected(
+      'grade rebuildId mismatch must be rejected',
+      (metadata, summaries) => ({
+        metadata,
+        summaries: summaries.map((summary, index) => index === 0 ? { ...summary, rebuildId: 'stale' } : summary)
+      }),
+      /rebuildId does not match/
+    );
+    await assertExistingDirectoryRejected(
+      'non-array members must be rejected',
+      (metadata, summaries) => ({
+        metadata,
+        summaries: summaries.map((summary, index) => index === 0 ? { ...summary, members: null } : summary)
+      }),
+      /members must be an array/
+    );
+    await assertExistingDirectoryRejected(
+      'projected count mismatch must be rejected',
+      (metadata, summaries) => ({
+        metadata: { ...metadata, memberCount: Number(metadata.memberCount) + 1 },
+        summaries
+      }),
+      /does not match metadata memberCount/
+    );
+    await assertExistingDirectoryRejected(
+      'duplicate public member IDs must be rejected',
+      (metadata, summaries) => {
+        const duplicate = summaries.map(summary => ({ ...summary, members: [...summary.members as object[]] }));
+        duplicate[1].members.push(duplicate[0].members[0]);
+        return {
+          metadata: { ...metadata, memberCount: Number(metadata.memberCount) + 1 },
+          summaries: duplicate
+        };
+      },
+      /duplicate member ID/
+    );
+    await restoreDirectoryDocuments(originalMetadata, originalSummaries);
 
     BetaStorage.setSessionDataScope({
       token: 'directory-student-token',
@@ -223,7 +337,7 @@ async function run(): Promise<void> {
 
     const memberDoc = await getDoc(doc(db, 'members', targetId));
     assert.equal(memberDoc.data()?.totalPoints, 27);
-    console.log('Student history and directory emulator test passed: 300-member directory in five reads, private fields excluded, 35 submissions, 13 meeting awards, 8 transcript rows, automatic-page API completion, accurate carryover points, and atomic profile/point summary updates.');
+    console.log('Student history and directory emulator test passed: 300-member directory in five reads, idempotent and corruption-detecting rebuild verification, private fields excluded, complete cursor paging, and atomic profile/point summary updates.');
   } finally {
     BetaStorage.setSessionDataScope(null);
     await Promise.all([
