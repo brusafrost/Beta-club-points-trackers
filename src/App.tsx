@@ -14,8 +14,22 @@ import { ProofModal } from './components/ProofModal';
 
 import { MemberHistoryModal } from './components/MemberHistoryModal';
 
+function studentDirectoryErrorMessage(error: unknown): string {
+  const code = error && typeof error === 'object' && 'code' in error
+    ? String(error.code)
+    : '';
+  if (code === 'resource-exhausted') {
+    return 'Firestore is temporarily out of capacity. Your dashboard is still available; please try loading more students later.';
+  }
+  if (code === 'unavailable' || code === 'deadline-exceeded') {
+    return 'The student directory is temporarily unavailable. Check your connection and try again.';
+  }
+  return 'Could not load the student directory. Please try again.';
+}
+
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [config, setConfig] = useState<AppConfig>(() => {
     BetaStorage.initialize();
     return BetaStorage.getConfig();
@@ -25,7 +39,7 @@ export default function App() {
   const [meetingPointAwards, setMeetingPointAwards] = useState<MeetingPointAward[]>([]);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [officers, setOfficers] = useState<Officer[]>([]);
-  const [studentMatrixData, setStudentMatrixData] = useState<Awaited<ReturnType<typeof BetaStorage.loadStudentMatrixData>> | null>(null);
+  const [studentMatrixData, setStudentMatrixData] = useState<{ members: Member[]; hasMore: boolean } | null>(null);
   const [isLoadingStudentMatrix, setIsLoadingStudentMatrix] = useState(false);
   const [studentMatrixError, setStudentMatrixError] = useState<string | null>(null);
   const studentMatrixRequestActive = useRef(false);
@@ -46,27 +60,53 @@ export default function App() {
     setOfficers(BetaStorage.getOfficers());
   }, []);
 
+  const loadOfficerHistoryPage = useCallback(
+    () => BetaStorage.loadOfficerHistoricalSubmissions(),
+    []
+  );
+  const loadAllOfficerHistory = useCallback(async () => {
+    let hasMore = true;
+    while (hasMore) {
+      const page = await BetaStorage.loadOfficerHistoricalSubmissions();
+      hasMore = page.hasMore;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (
+      session?.isOfficer
+      && (activeSection === 'analytics' || activeSection === 'tracker' || selectedHistoryMember)
+    ) {
+      void loadAllOfficerHistory().catch(() => undefined);
+    }
+  }, [session?.isOfficer, activeSection, selectedHistoryMember, loadAllOfficerHistory]);
+
   const loadStudentMatrix = useCallback(() => {
-    if (studentMatrixData || studentMatrixRequestActive.current) return;
+    if (studentMatrixRequestActive.current || studentMatrixData?.hasMore === false) return;
     studentMatrixRequestActive.current = true;
     setIsLoadingStudentMatrix(true);
     setStudentMatrixError(null);
     void BetaStorage.loadStudentMatrixData()
-      .then(setStudentMatrixData)
+      .then(page => setStudentMatrixData(current => ({
+        members: [...(current?.members || []), ...page.members],
+        hasMore: page.hasMore
+      })))
       .catch(error => {
-        setStudentMatrixError(error instanceof Error ? error.message : String(error));
+        console.error('Could not load student directory page:', error);
+        setStudentMatrixError(studentDirectoryErrorMessage(error));
       })
       .finally(() => {
         studentMatrixRequestActive.current = false;
         setIsLoadingStudentMatrix(false);
       });
-  }, [studentMatrixData]);
+  }, [studentMatrixData?.hasMore]);
 
 
   // Initialize app
   useEffect(() => {
     (async () => {
       BetaStorage.setOnChange(refreshAllData);
+      BetaStorage.setOnStorageError(setStorageError);
       await BetaStorage.initialize();
       refreshAllData();
       const savedSession = BetaStorage.getSession();
@@ -110,6 +150,7 @@ export default function App() {
     return (
       <LoginView
         onLoginSuccess={handleLoginSuccess}
+        storageError={storageError}
       />
     );
   }
@@ -131,6 +172,13 @@ export default function App() {
           onLogout={handleLogout}
           pendingCount={pendingCount}
         />
+
+        {storageError && (
+          <div role="alert" className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+            <span>{storageError}</span>
+            <button type="button" onClick={() => setStorageError(null)} className="font-semibold underline">Dismiss</button>
+          </div>
+        )}
 
         {/* Main Content Area */}
         <main className="flex-1">
@@ -214,6 +262,7 @@ export default function App() {
               onRefresh={refreshAllData}
               onViewProof={setSelectedProofSub}
               onViewMemberHistory={setSelectedHistoryMember}
+              onLoadOfficerHistory={loadOfficerHistoryPage}
             />
           )}
 

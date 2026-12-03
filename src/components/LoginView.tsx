@@ -5,9 +5,10 @@ import { User, ShieldCheck, LogIn, UserPlus, ArrowRight, Eye, EyeOff, Lock, Aler
 
 interface LoginViewProps {
   onLoginSuccess: (session: AuthSession) => void;
+  storageError?: string | null;
 }
 
-export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
+export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, storageError }) => {
   const [roleMode, setRoleMode] = useState<'student' | 'officer'>('student');
   const [studentMode, setStudentMode] = useState<'signin' | 'register'>('signin');
 
@@ -225,6 +226,13 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess }) => {
           <div className="p-3 bg-emerald-50 text-emerald-900 border border-emerald-200 rounded-xl text-xs flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
             <span>{successMsg}</span>
+          </div>
+        )}
+
+        {storageError && (
+          <div role="alert" className="p-3 bg-amber-50 text-amber-950 border border-amber-200 rounded-xl text-xs flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
+            <span>{storageError}</span>
           </div>
         )}
 

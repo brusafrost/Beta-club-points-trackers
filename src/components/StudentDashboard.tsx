@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { Member, Submission, AppConfig, MeetingPointAward, EventItem, OldTranscriptEntry } from '../types';
+import { Member, Submission, AppConfig, MeetingPointAward, EventItem } from '../types';
 import { BetaStorage } from '../services/storage';
 import { formatDate } from '../utils/dateFormatter';
 import { submissionBelongsToMember } from '../utils/submissionBelongsToMember';
@@ -38,9 +38,7 @@ interface StudentDashboardProps {
   config: AppConfig;
   studentMatrixData: {
     members: Member[];
-    submissions: Submission[];
-    meetingPointAwards: MeetingPointAward[];
-    oldTranscriptEntries: OldTranscriptEntry[];
+    hasMore: boolean;
   } | null;
   isLoadingStudentMatrix: boolean;
   studentMatrixError: string | null;
@@ -647,20 +645,23 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       {activeTab === 'students' && (
         <div className="bg-white rounded-2xl p-6 border border-zinc-200 shadow-xs space-y-5">
           <div>
-            <h2 className="text-lg font-bold text-zinc-900">All Students — Points by Event</h2>
-            <p className="text-xs text-zinc-500 font-mono">Events shown as columns; approved points per event listed per student.</p>
+            <h2 className="text-lg font-bold text-zinc-900">Student Points Directory</h2>
+            <p className="text-xs text-zinc-500 font-mono">Member names and total points load 25 profiles at a time. Individual service history is private.</p>
           </div>
 
           {isLoadingStudentMatrix && <p className="text-sm text-zinc-500">Loading student point records...</p>}
-          {studentMatrixError && <p role="alert" className="text-sm text-red-700">Could not load student point records: {studentMatrixError}</p>}
+          {studentMatrixError && <p role="alert" className="text-sm text-red-700">{studentMatrixError}</p>}
           {studentMatrixData && (
             <AllStudentsMatrix
               members={studentMatrixData.members}
-              submissions={studentMatrixData.submissions}
+              submissions={[]}
               events={events}
-              meetingPointAwards={studentMatrixData.meetingPointAwards}
-              oldTranscriptEntries={studentMatrixData.oldTranscriptEntries}
+              meetingPointAwards={[]}
+              oldTranscriptEntries={[]}
               viewerMemberId={member.studentId || member.email.toLowerCase().trim()}
+              hasMoreMembers={studentMatrixData.hasMore}
+              isLoadingMoreMembers={isLoadingStudentMatrix}
+              onLoadMoreMembers={onLoadStudentMatrix}
             />
           )}
         </div>

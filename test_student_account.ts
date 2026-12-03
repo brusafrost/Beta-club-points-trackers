@@ -27,6 +27,9 @@ const legacyDuplicateRef = doc(db, 'members', `${studentId}-legacy`);
 const ownSubmissionRef = doc(db, 'submissions', `scope-own-${studentId}`);
 const otherSubmissionRef = doc(db, 'submissions', `scope-other-${studentId}`);
 const createdSubmissionIds: string[] = [];
+const matrixMemberRefs = Array.from({ length: 28 }, (_, index) =>
+  doc(db, 'members', `matrix-${studentId}-${index}`)
+);
 
 async function run(): Promise<void> {
   try {
@@ -62,13 +65,19 @@ async function run(): Promise<void> {
         id: ownSubmissionRef.id,
         studentId,
         studentEmail: registeredAccount?.email,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
+        category: 'Emulator Save Test',
+        status: 'Pending',
+        points: 1
       }),
       setDoc(otherSubmissionRef, {
         id: otherSubmissionRef.id,
         studentId: `${studentId}0`,
         studentEmail: `outsider-${studentId}@example.invalid`,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
+        category: 'Emulator Save Test',
+        status: 'Approved',
+        points: 3
       })
     ]);
     BetaStorage.setSessionDataScope({
@@ -93,8 +102,47 @@ async function run(): Promise<void> {
       'a student submission listener must return only that student’s records'
     );
 
-    const matrixData = await BetaStorage.loadStudentMatrixData();
-    assert.equal(matrixData.members.length, 2, 'the full roster loads only when the student requests the matrix');
+    BetaStorage.setSessionDataScope({
+      token: 'officer-test-token',
+      email: 'officer@example.invalid',
+      isOfficer: true
+    });
+    const officerDeadline = Date.now() + 5000;
+    while (!BetaStorage.getSubmissions().some(submission => submission.id === ownSubmissionRef.id) && Date.now() < officerDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.deepEqual(
+      BetaStorage.getSubmissions().map(submission => submission.id),
+      [ownSubmissionRef.id],
+      'the initial officer listener must contain only pending submissions'
+    );
+    await BetaStorage.loadOfficerHistoricalSubmissions();
+    assert.ok(
+      BetaStorage.getSubmissions().some(submission => submission.id === otherSubmissionRef.id),
+      'approved submissions should load through the separate historical page'
+    );
+
+    await Promise.all(matrixMemberRefs.map((reference, index) => setDoc(reference, {
+      id: reference.id,
+      firstName: 'Matrix',
+      lastName: `Student ${index}`,
+      name: `Matrix Student ${index}`,
+      email: `matrix-${studentId}-${index}@example.invalid`,
+      studentId: `${studentId.slice(0, 7)}${String(index).padStart(2, '0')}`,
+      totalPoints: index
+    })));
+    BetaStorage.setSessionDataScope({
+      token: 'test-token',
+      email: registeredAccount?.email || '',
+      isOfficer: false,
+      memberId: studentId
+    });
+    const firstMatrixPage = await BetaStorage.loadStudentMatrixData();
+    assert.equal(firstMatrixPage.members.length, 25, 'student matrix must load at most 25 directory records per page');
+    assert.equal(firstMatrixPage.hasMore, true);
+    const secondMatrixPage = await BetaStorage.loadStudentMatrixData();
+    assert.equal(secondMatrixPage.members.length, 5);
+    assert.equal(secondMatrixPage.hasMore, false);
 
     const savedSubmission = await BetaStorage.addSubmission(
       expectedOriginalName,
@@ -143,6 +191,7 @@ async function run(): Promise<void> {
       legacyDuplicateRef,
       ownSubmissionRef,
       otherSubmissionRef,
+      ...matrixMemberRefs,
       ...createdSubmissionIds.map(id => doc(db, 'submissions', id))
     ].map(reference => deleteDoc(reference).catch(() => undefined)));
     await terminate(db);

@@ -12,9 +12,23 @@ interface Props {
   oldTranscriptEntries?: OldTranscriptEntry[];
   isOfficer?: boolean;
   viewerMemberId?: string;
+  hasMoreMembers?: boolean;
+  isLoadingMoreMembers?: boolean;
+  onLoadMoreMembers?: () => void;
 }
 
-export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, events, meetingPointAwards, oldTranscriptEntries, isOfficer = false, viewerMemberId }) => {
+export const AllStudentsMatrix: React.FC<Props> = ({
+  members,
+  submissions,
+  events,
+  meetingPointAwards,
+  oldTranscriptEntries,
+  isOfficer = false,
+  viewerMemberId,
+  hasMoreMembers = false,
+  isLoadingMoreMembers = false,
+  onLoadMoreMembers
+}) => {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
   const pageSize = 25;
@@ -46,7 +60,7 @@ export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, event
       const adjustment = canSeePrivatePoints
         ? (Number(m.manualPointAdjustment) || 0) - meetingAwardPoints
         : 0;
-      const total = canSeePrivatePoints ? totalServicePoints + bonus : Number(m.totalPoints) || 0;
+      const total = isOfficer ? totalServicePoints + bonus : Number(m.totalPoints) || 0;
       return { member: m, cells, eventTotal, bonus, adjustment, total };
     });
 
@@ -69,7 +83,7 @@ export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, event
   }, [filtered]);
 
   const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
-  const pageRows = sorted.slice((page - 1) * pageSize, page * pageSize);
+  const pageRows = isOfficer ? sorted.slice((page - 1) * pageSize, page * pageSize) : sorted;
 
   const chartMax = Math.max(...sorted.map(row => row.eventTotal), 1);
   const chartEvents = displayEvents;
@@ -79,17 +93,20 @@ export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, event
   ];
 
   const handleExportCSV = () => {
-    const headers = ['Name', ...(isOfficer ? ['Email', 'Student ID'] : []), 'Grade', ...displayEvents, 'Total Points'];
+    const headers = isOfficer
+      ? ['Name', 'Email', 'Student ID', 'Grade', ...displayEvents, 'Bonus (not event)', 'Manual adjustment (included in Beta-specific)', 'Total Points']
+      : ['Name', 'Grade', 'Total Points'];
     const rows = sorted.map(r => [
       `"${r.member.name.replace(/"/g, '""')}"`,
       ...(isOfficer ? [`"${(r.member.email || '').replace(/"/g, '""')}"`, r.member.studentId || ''] : []),
       r.member.gradeLevel || '',
-      ...r.cells.map(c => (c.points || 0).toFixed(1)),
-      ...(isOfficer ? [r.bonus.toFixed(1), r.adjustment.toFixed(1)] : [r.member.studentId === viewerMemberId || r.member.email.toLowerCase().trim() === viewerMemberId ? r.bonus.toFixed(1) : '', r.member.studentId === viewerMemberId || r.member.email.toLowerCase().trim() === viewerMemberId ? r.adjustment.toFixed(1) : '']),
+      ...(isOfficer ? [
+        ...r.cells.map(c => (c.points || 0).toFixed(1)),
+        r.bonus.toFixed(1),
+        r.adjustment.toFixed(1)
+      ] : []),
       r.total.toFixed(1)
     ]);
-    if (isOfficer) headers.splice(headers.length - 1, 0, 'Bonus (not event)', 'Manual adjustment (included in Beta-specific)');
-    else headers.splice(headers.length - 1, 0, 'My bonus (not event)', 'My adjustment (included in Beta-specific)');
     const csv = [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
@@ -110,7 +127,7 @@ export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, event
           <input
             value={query}
             onChange={e => { setQuery(e.target.value); setPage(1); }}
-            placeholder="Search students by name, email, ID, or grade..."
+            placeholder={isOfficer ? 'Search students by name, email, ID, or grade...' : 'Search loaded students by name or grade...'}
             className="w-full pl-9 pr-3 py-2 bg-zinc-50 border border-zinc-200 rounded-xl text-xs font-mono text-zinc-900 focus:outline-hidden"
           />
         </div>
@@ -121,7 +138,7 @@ export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, event
         </div>
       </div>
 
-      {sorted.length > 0 && chartEvents.length > 0 && (
+      {isOfficer && sorted.length > 0 && chartEvents.length > 0 && (
         <div className="mb-5 rounded-xl border border-zinc-200 bg-zinc-50 p-4">
           <div className="flex items-center justify-between gap-3 mb-3">
             <div>
@@ -171,11 +188,11 @@ export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, event
               <th className="py-2 px-3">Student</th>
               {isOfficer && <th className="py-2 px-3">Email</th>}
               <th className="py-2 px-3">Grade</th>
-              {displayEvents.map((ev, i) => (
+              {isOfficer && displayEvents.map((ev, i) => (
                 <th key={i} className="py-2 px-3 text-right min-w-[110px]">{ev}</th>
               ))}
-              <th className="py-2 px-3 text-right min-w-[110px]">{isOfficer ? 'Bonus (not event)' : 'My bonus'}</th>
-              <th className="py-2 px-3 text-right min-w-[110px]">{isOfficer ? 'Adjustment (in Beta-specific)' : 'My adjustment (in Beta-specific)'}</th>
+              {isOfficer && <th className="py-2 px-3 text-right min-w-[110px]">Bonus (not event)</th>}
+              {isOfficer && <th className="py-2 px-3 text-right min-w-[110px]">Adjustment (in Beta-specific)</th>}
               <th className="py-2 px-3 text-right">Total</th>
             </tr>
           </thead>
@@ -185,11 +202,11 @@ export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, event
                 <td className="py-2 px-3 font-semibold text-zinc-900">{r.member.name}</td>
                 {isOfficer && <td className="py-2 px-3 text-zinc-600">{r.member.email || 'No email'}</td>}
                 <td className="py-2 px-3 text-zinc-600">{r.member.gradeLevel || ''}</td>
-                {r.cells.map((c, i) => (
+                {isOfficer && r.cells.map((c, i) => (
                   <td key={i} className="py-2 px-3 text-right">{c.points > 0 ? c.points.toFixed(1) : '-'}</td>
                 ))}
-                <td className="py-2 px-3 text-right">{r.bonus ? r.bonus.toFixed(1) : '-'}</td>
-                <td className="py-2 px-3 text-right">{r.adjustment ? r.adjustment.toFixed(1) : '-'}</td>
+                {isOfficer && <td className="py-2 px-3 text-right">{r.bonus ? r.bonus.toFixed(1) : '-'}</td>}
+                {isOfficer && <td className="py-2 px-3 text-right">{r.adjustment ? r.adjustment.toFixed(1) : '-'}</td>}
                 <td className="py-2 px-3 text-right font-bold">{r.total.toFixed(1)}</td>
               </tr>
             ))}
@@ -198,12 +215,30 @@ export const AllStudentsMatrix: React.FC<Props> = ({ members, submissions, event
       </div>
 
       <div className="flex items-center justify-between mt-3 text-xs font-mono text-zinc-600">
-        <div>Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, sorted.length)} of {sorted.length} students</div>
-        <div className="flex items-center gap-2">
-          <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page <= 1} className="px-2 py-1 rounded-lg border bg-white">Prev</button>
-          <span>Page {page} / {totalPages}</span>
-          <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page >= totalPages} className="px-2 py-1 rounded-lg border bg-white">Next</button>
-        </div>
+        {isOfficer ? (
+          <>
+            <div>Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, sorted.length)} of {sorted.length} loaded students</div>
+            <div className="flex items-center gap-2">
+              <button onClick={() => setPage(p => Math.max(1, p - 1))} disabled={page <= 1} className="px-2 py-1 rounded-lg border bg-white">Prev</button>
+              <span>Page {page} / {totalPages}</span>
+              <button onClick={() => setPage(p => Math.min(totalPages, p + 1))} disabled={page >= totalPages} className="px-2 py-1 rounded-lg border bg-white">Next</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div>Showing {sorted.length} loaded students{hasMoreMembers ? ' — more available' : ''}</div>
+            {hasMoreMembers && (
+              <button
+                type="button"
+                onClick={onLoadMoreMembers}
+                disabled={isLoadingMoreMembers}
+                className="px-3 py-1.5 rounded-lg border bg-white disabled:opacity-50"
+              >
+                {isLoadingMoreMembers ? 'Loading…' : 'Load 25 more'}
+              </button>
+            )}
+          </>
+        )}
       </div>
     </div>
   );

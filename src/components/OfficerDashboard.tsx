@@ -54,6 +54,7 @@ interface OfficerDashboardProps {
   onRefresh: () => void;
   onViewProof: (sub: Submission) => void;
   onViewMemberHistory?: (member: Member) => void;
+  onLoadOfficerHistory: () => Promise<{ hasMore: boolean; loaded: number }>;
 }
 
 export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
@@ -65,7 +66,8 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   config,
   onRefresh,
   onViewProof,
-  onViewMemberHistory
+  onViewMemberHistory,
+  onLoadOfficerHistory
 }) => {
   const { showToast } = useToast();
   // 4-tab layout: Inbox, Student History & Transcripts, Tools/Bonus, Settings
@@ -140,6 +142,15 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   useEffect(() => {
     ProofImageStore.getStorageEstimate().then(setStorageEstimate);
   }, [submissions]);
+
+  const needsHistory = activeTab === 'history'
+    || activeTab === 'tools'
+    || activeTab === 'students'
+    || (activeTab === 'inbox' && inboxFilter !== 'pending');
+
+  useEffect(() => {
+    if (needsHistory) void onLoadOfficerHistory().catch(() => undefined);
+  }, [needsHistory, onLoadOfficerHistory]);
 
   const meetingPointPreview = useMemo(() => {
     const membersByStudentId = new Map<string, Member[]>();
@@ -879,6 +890,18 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
           </button>
         </div>
       </div>
+
+      {needsHistory && BetaStorage.hasMoreOfficerHistoricalSubmissions() && (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            onClick={() => { void onLoadOfficerHistory().catch(() => undefined); }}
+            className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50"
+          >
+            Load 25 more historical submissions
+          </button>
+        </div>
+      )}
 
       {/* TAB X: ALL STUDENTS MATRIX */}
       {activeTab === 'students' && (

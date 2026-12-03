@@ -1,4 +1,4 @@
-import { collection, doc, getDocs, writeBatch, type Firestore } from 'firebase/firestore';
+import { collection, doc, getDocs, query, where, writeBatch, type Firestore } from 'firebase/firestore';
 import type { EventItem, ServiceActivityType, Submission } from '../types';
 
 const MAX_BATCH_WRITES = 500;
@@ -7,7 +7,10 @@ async function preserveApprovedTypes(
   database: Firestore,
   event: EventItem
 ): Promise<{ submissions: Submission[]; error?: string }> {
-  const snapshot = await getDocs(collection(database, 'submissions'));
+  const snapshot = await getDocs(query(
+    collection(database, 'submissions'),
+    where('status', '==', 'Approved')
+  ));
   const matchingSubmissions = snapshot.docs
     .map(document => ({ id: document.id, data: document.data() as Submission }))
     .filter(({ data }) => data.status === 'Approved'

@@ -1,5 +1,10 @@
 import { initializeApp } from 'firebase/app';
-import { getFirestore } from 'firebase/firestore';
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager
+} from 'firebase/firestore';
 
 const firebaseConfig = {
   projectId: "compact-plexus-clcf1",
@@ -11,4 +16,23 @@ const firebaseConfig = {
 };
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, "ai-studio-betaclubpointstr-5acfd9f5-9724-4468-8b13-1f8bc6d3f860");
+const databaseId = "ai-studio-betaclubpointstr-5acfd9f5-9724-4468-8b13-1f8bc6d3f860";
+
+function createFirestore() {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+    return getFirestore(app, databaseId);
+  }
+
+  try {
+    return initializeFirestore(app, {
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager()
+      })
+    }, databaseId);
+  } catch (error) {
+    console.error('Persistent Firestore cache is unavailable; using memory cache instead:', error);
+    return getFirestore(app, databaseId);
+  }
+}
+
+export const db = createFirestore();

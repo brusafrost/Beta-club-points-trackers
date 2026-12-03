@@ -39,7 +39,10 @@ When sign-in reports multiple profiles, an officer should review every active ro
 ### Firestore Usage and Security
 
 - Student/officer sign-in does not write to Firestore. A successful new student registration writes one member document; a duplicate registration is rejected without creating or replacing a profile.
-- Before sign-in, the app listens only to the config document. A student session listens to that student's profile, submissions, meeting awards, and carryover transcript entries; it does not subscribe to the full member roster. The full roster and all-student point history are fetched only if the student opens the all-students matrix. Officer sessions load the full roster, submissions, audit log, and deleted members. Initial listener snapshots and documents delivered after changes count as reads.
+- Before sign-in, the app fetches only the config document. A student session listens to that student's profile and submissions, plus that member's meeting awards and carryover transcript entries; it does not subscribe to the full member roster. The student matrix fetches member profiles 25 at a time and offers a “Load 25 more” control; it no longer downloads submissions, awards, and transcripts just to build a student-facing points table. Officer approval listens only to `Pending` submissions. Approved/rejected history is fetched in pages of 25. Analytics, tracker, and selected-member history workflows may load successive pages to calculate complete results, so their cumulative reads can still include the full history. Officer roster, audit, deleted-member, meeting-award, and transcript views still load their collections for existing admin workflows. Initial listener snapshots and documents delivered after changes count as reads.
+- Event and officer catalogs are cached in memory and browser localStorage for five minutes. Firestore's IndexedDB persistent cache is enabled where supported, including multi-tab use. These caches can avoid some repeat reads, but they are not a guarantee of zero billed reads: online server queries/listeners can still read documents, and localStorage/catalog contents are not authorization controls.
+- These changes bound a student matrix request to at most 25 member documents and an officer history-page request to at most 25 historical submissions. Actual savings depend on how often each view is opened, cache state, and how many documents change; they cannot be expressed as a fixed daily-read reduction. A member's point recalculation queries only submissions matching that member's email or student ID rather than scanning the submissions collection. Sign-in itself does not write documents.
+- Read failures, including quota exhaustion and temporary unavailability, are logged and surfaced as a user-facing retry message. The one-time legacy manual-point migration still performs its guarded full scan once; do not repeatedly clear its migration marker.
 - Check Firebase Console usage and the project's plan to identify whether reads or writes are actually being exhausted; do not assume a reported “60k” limit is specifically a write limit. Firestore reads, writes, and deletes have separate usage metrics; listener reads appear as reads.
 - The checked-in [`firestore.rules`](./firestore.rules) currently permits unauthenticated reads and writes. The officer passcode is checked in client code and is not Firebase authorization. A public deployment with these rules is not secured: client-side validation and transactions cannot stop arbitrary clients from reading or writing the database. Before storing real student data, implement Firebase Authentication and restrictive Firestore rules (or route privileged writes through a trusted backend), then test the rules against every app workflow.
 - Password changes/resets are unavailable because Firebase Authentication is not integrated. The app must not claim that a student password was set or changed.
@@ -99,27 +102,11 @@ The compiled, production-ready static files will be generated in the `dist/` dir
 
 ---
 
-## Deployment Options
+## Deployment
 
-These are hosting options only; they do not secure Firestore. Review the [Firestore usage and security notes](#firestore-usage-and-security) and configure Authentication and restrictive rules before using real student data.
+The only supported deployment target is [GitHub Pages](https://brusafrost.github.io/Beta-club-points-trackers/). Hosting does not secure Firestore. Review the [Firestore usage and security notes](#firestore-usage-and-security) before using real student data.
 
-### Option A: GitHub Pages (Recommended for Schools)
-1. Push this repository to your GitHub account.
-2. In GitHub, go to **Settings → Pages** and select **GitHub Actions** as the build and deployment source.
-3. The included [`deploy.yml`](./.github/workflows/deploy.yml) workflow runs `npm run build`, copies the custom-domain [`CNAME`](./CNAME) into `dist/`, and deploys that artifact on pushes to `main` or `master` (or via manual workflow dispatch).
-4. The workflow builds the Vite app from `index.html` and `src/main.tsx`; standalone HTML copies in the repository are not the deployed application.
-5. Confirm the deployment in the repository's **Actions** tab. DNS and the custom-domain setting must also be configured in GitHub Pages.
-
-### Option B: Vercel (1-Click Deployment)
-1. Go to [Vercel](https://vercel.com) and log in with your GitHub account.
-2. Click **Add New... &rarr; Project**.
-3. Select your `beta-points-tracker` repository and click **Deploy**.
-4. Your tracker will be live instantly on a free `.vercel.app` domain.
-
-### Option C: Netlify (Drag & Drop)
-1. Run `npm run build` on your computer.
-2. Go to [app.netlify.com/drop](https://app.netlify.com/drop).
-3. Drag and drop the `dist/` folder to deploy immediately.
+Push to `main` to run the included [`deploy.yml`](./.github/workflows/deploy.yml) workflow, or trigger it manually from the repository's **Actions** tab. It builds the app from `index.html` and `src/main.tsx` and deploys to the URL above. The old custom-domain file is removed so this project uses the GitHub Pages URL only.
 
 ---
 
