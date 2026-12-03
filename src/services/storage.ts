@@ -28,18 +28,11 @@ let transcriptEntriesScope: string | null = null;
 let meetingPointAwardsScope: string | null = null;
 let submissionsScope: string | null = null;
 let memberScope: string | null = null;
-let studentMatrixDataPromise: Promise<{
-  members: Member[];
-  hasMore: boolean;
-}> | null = null;
-let studentDirectoryScope: string | null = null;
-let studentDirectoryHasMore = true;
 let catalogCache: { events: EventItem[]; officers: Officer[] } | null = null;
 let officerRosterCursor: { name: string; id: string } | null = null;
 let officerRosterHasMore = true;
 let pendingSubmissionCursor: string | null = null;
 let pendingSubmissionsHaveMore = true;
-let studentDirectoryCursor: { name: string; id: string } | null = null;
 const adminCursors: Record<string, { value: string; id: string } | null> = {
   deletedMembers: null,
   auditLogs: null,
@@ -536,65 +529,6 @@ export class BetaStorage {
   public static hasMoreOfficerHistoricalSubmissions(): boolean {
     return officerHistoricalSubmissionsHasMore;
   }
-  public static loadStudentMatrixData(): Promise<{
-    members: Member[];
-    hasMore: boolean;
-  }> {
-    if (!studentMatrixDataPromise) {
-      if (!studentDirectoryHasMore) return Promise.resolve({ members: [], hasMore: false });
-      const cached = studentDirectoryCursor
-        ? null
-        : getSessionCache<{ members: Member[]; hasMore: boolean; cursor?: { name: string; id: string } }>('student-matrix-page-0');
-      if (cached) {
-        studentDirectoryHasMore = cached.hasMore;
-        studentDirectoryCursor = cached.cursor || null;
-        const request = Promise.resolve(cached);
-        studentMatrixDataPromise = request;
-        return request.finally(() => {
-          if (studentMatrixDataPromise === request) studentMatrixDataPromise = null;
-        });
-      }
-      const pageSize = Math.min(25, getSessionReadBudget().remaining);
-      if (pageSize < 1) return Promise.reject(new Error('The Firestore read budget is exhausted for this tab session.'));
-      let membersQuery = query(
-        collection(db, 'members'),
-        orderBy('name'),
-        orderBy(documentId()),
-        limit(pageSize)
-      );
-      if (studentDirectoryCursor) {
-        membersQuery = query(membersQuery, startAfter(studentDirectoryCursor.name, studentDirectoryCursor.id));
-      }
-      const request = trackedGetDocs(membersQuery, {
-        file: 'storage.ts',
-        functionName: 'loadStudentMatrixData',
-        collection: 'members',
-        maximum: pageSize
-      }).then(snapshot => {
-        const lastMember = snapshot.docs.at(-1);
-        studentDirectoryCursor = lastMember
-          ? { name: String(lastMember.data().name || ''), id: lastMember.id }
-          : studentDirectoryCursor;
-        studentDirectoryHasMore = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
-        const page = {
-          members: snapshot.docs.map(document => document.data() as Member),
-          hasMore: studentDirectoryHasMore
-        };
-        if (page.members.length > 0) {
-          setSessionCache('student-matrix-page-0', {
-            ...page,
-            cursor: studentDirectoryCursor || undefined
-          });
-        }
-        return page;
-      });
-      studentMatrixDataPromise = request;
-      return request.finally(() => {
-        if (studentMatrixDataPromise === request) studentMatrixDataPromise = null;
-      });
-    }
-    return studentMatrixDataPromise;
-  }
   public static getOldTranscriptEntries(): OldTranscriptEntry[] { return [...localOldTranscriptEntries]; }
   public static getOldTranscriptEntriesForMember(memberId: string): OldTranscriptEntry[] {
     return localOldTranscriptEntries.filter(entry => entry.memberId === memberId);
@@ -603,12 +537,6 @@ export class BetaStorage {
     const isOfficer = session?.isOfficer === true;
     setSessionReadBudgetRole(isOfficer);
     const nextMemberScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
-    if (studentDirectoryScope !== nextMemberScope) {
-      studentDirectoryScope = nextMemberScope;
-      studentDirectoryCursor = null;
-      studentDirectoryHasMore = true;
-      studentMatrixDataPromise = null;
-    }
     if (nextMemberScope !== memberScope) {
       memberScope = nextMemberScope;
       localMembers = [];
@@ -631,7 +559,6 @@ export class BetaStorage {
 
     const meetingScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
     if (meetingScope !== meetingPointAwardsScope) {
-      studentMatrixDataPromise = null;
       meetingPointAwardsScope = meetingScope;
       localMeetingPointAwards = [];
     }
@@ -894,7 +821,6 @@ export class BetaStorage {
       } : existing);
       clearSessionCache(`student-dashboard-${memberId}`);
       clearSessionCachePrefix('officer-roster-');
-      clearSessionCachePrefix('student-matrix-page-');
       triggerChange();
       return { success: true };
     } catch (error) {
@@ -916,7 +842,6 @@ export class BetaStorage {
       ? { ...existing, totalPoints: Math.round(desiredTotal * 10) / 10, manualPointAdjustment: adjustment }
       : existing);
     clearSessionCachePrefix('officer-roster-');
-    clearSessionCachePrefix('student-matrix-page-');
     clearSessionCache(`student-dashboard-${member.id}`);
     triggerChange();
     this.log('Manual points adjustment', member.name, `Total set to ${desiredTotal.toFixed(1)} points; adjustment ${adjustment.toFixed(1)}.`);
@@ -953,7 +878,6 @@ export class BetaStorage {
     setDoc(doc(db, 'members', id), updated);
     localMembers = localMembers.map(existing => existing.id === id ? updated : existing);
     clearSessionCachePrefix('officer-roster-');
-    clearSessionCachePrefix('student-matrix-page-');
     clearSessionCache(`student-dashboard-${id}`);
     triggerChange();
     return true;
@@ -975,7 +899,6 @@ export class BetaStorage {
     localSubmissions = localSubmissions.filter(submission => !submissionBelongsToMember(submission, member));
     clearSessionCache(`student-dashboard-${member.id}`);
     clearSessionCachePrefix('officer-roster-');
-    clearSessionCachePrefix('student-matrix-page-');
     clearSessionCachePrefix('officer-deletedMembers-');
     clearSessionCachePrefix('officer-pending-');
     clearSessionCachePrefix('officer-history-');
@@ -994,7 +917,6 @@ export class BetaStorage {
     localDeletedMembers = localDeletedMembers.filter(existing => `${existing.id}-${existing.deletedAt}` !== archiveId);
     clearSessionCache(`student-dashboard-${member.id}`);
     clearSessionCachePrefix('officer-roster-');
-    clearSessionCachePrefix('student-matrix-page-');
     clearSessionCachePrefix('officer-deletedMembers-');
     triggerChange();
     return { success: true };
@@ -1064,7 +986,6 @@ export class BetaStorage {
     if (importedMembers.length) await batch.commit();
     localMembers = [...localMembers, ...importedMembers];
     clearSessionCachePrefix('officer-roster-');
-    clearSessionCachePrefix('student-matrix-page-');
     triggerChange();
     return { added: importedMembers.length, updated: 0, merged: 0 };
   }
@@ -1199,7 +1120,6 @@ export class BetaStorage {
       await setDoc(doc(db, 'members', member.id), { totalPoints: rounded }, { merge: true });
       localMembers = localMembers.map(existing => existing.id === member.id ? { ...existing, totalPoints: rounded } : existing);
       clearSessionCachePrefix('officer-roster-');
-      clearSessionCachePrefix('student-matrix-page-');
       clearSessionCache(`student-dashboard-${member.id}`);
       triggerChange();
       return rounded;

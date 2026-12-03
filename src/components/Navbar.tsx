@@ -92,24 +92,18 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               <PlusCircle className="w-4 h-4" /> Log Hours
             </button>
-            <button
-              onClick={() => onSelectSection('roster')}
-              className={`flex-shrink-0 flex min-h-11 items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
-                activeSection === 'roster' ? 'bg-white text-zinc-900 shadow-sm' : 'text-zinc-500 hover:text-zinc-900'
-              }`}
-            >
-              <Users className="w-4 h-4" /> Rankings
-            </button>
           </>
         )}
-        <button
-          onClick={() => onSelectSection('tracker')}
-          className={`flex-shrink-0 flex min-h-11 items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
-            activeSection === 'tracker' ? 'bg-white text-zinc-900 shadow-sm' : 'text-zinc-500 hover:text-zinc-900'
-          }`}
-        >
-          <Table className="w-4 h-4" /> Full Tracker
-        </button>
+        {session.isOfficer && (
+          <button
+            onClick={() => onSelectSection('tracker')}
+            className={`flex-shrink-0 flex min-h-11 items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+              activeSection === 'tracker' ? 'bg-white text-zinc-900 shadow-sm' : 'text-zinc-500 hover:text-zinc-900'
+            }`}
+          >
+            <Table className="w-4 h-4" /> Full Tracker
+          </button>
+        )}
       </nav>
 
       {/* User Actions & Session Info */}

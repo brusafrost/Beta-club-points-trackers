@@ -249,17 +249,13 @@ async function run(): Promise<void> {
     sessionValues.clear();
     resetSessionReadBudgetForTests();
     BetaStorage.setSessionDataScope({
-      token: 'student-matrix-test-token',
+      token: 'student-privacy-test-token',
       email: registeredAccount?.email || '',
       isOfficer: false,
       memberId: studentId
     });
-    const firstMatrixPage = await BetaStorage.loadStudentMatrixData();
-    assert.equal(firstMatrixPage.members.length, 25, 'student matrix must load at most 25 directory records per page');
-    assert.equal(firstMatrixPage.hasMore, true);
-    const secondMatrixPage = await BetaStorage.loadStudentMatrixData();
-    assert.equal(secondMatrixPage.members.length, 4);
-    assert.equal(secondMatrixPage.hasMore, false);
+    assert.equal(BetaStorage.getMembers().length, 0, 'switching from an officer session must not retain the roster in a student session');
+    assert.equal(getSessionReadBudget().used, 0, 'entering a student session must not load the shared student directory');
     assert.equal(getSessionReadBudget().limit, 40, 'regular student sessions must retain the 40-read ceiling');
     resetSessionReadBudget();
     const studentEmptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));

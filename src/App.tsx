@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { AuthSession, Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward } from './types';
 import { BetaStorage } from './services/storage';
 import { Navbar } from './components/Navbar';
@@ -14,19 +14,6 @@ import { ProofModal } from './components/ProofModal';
 
 import { MemberHistoryModal } from './components/MemberHistoryModal';
 
-function studentDirectoryErrorMessage(error: unknown): string {
-  const code = error && typeof error === 'object' && 'code' in error
-    ? String(error.code)
-    : '';
-  if (code === 'resource-exhausted') {
-    return 'Firestore is temporarily out of capacity. Your dashboard is still available; please try loading more students later.';
-  }
-  if (code === 'unavailable' || code === 'deadline-exceeded') {
-    return 'The student directory is temporarily unavailable. Check your connection and try again.';
-  }
-  return 'Could not load the student directory. Please try again.';
-}
-
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
@@ -36,11 +23,6 @@ export default function App() {
   const [meetingPointAwards, setMeetingPointAwards] = useState<MeetingPointAward[]>([]);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [officers, setOfficers] = useState<Officer[]>([]);
-  const [studentMatrixData, setStudentMatrixData] = useState<{ members: Member[]; hasMore: boolean } | null>(null);
-  const [isLoadingStudentMatrix, setIsLoadingStudentMatrix] = useState(false);
-  const [studentMatrixError, setStudentMatrixError] = useState<string | null>(null);
-  const studentMatrixRequestActive = useRef(false);
-
   const [activeSection, setActiveSection] = useState<string>('dashboard');
   const [selectedProofSub, setSelectedProofSub] = useState<Submission | null>(null);
   const [selectedHistoryMember, setSelectedHistoryMember] = useState<Member | null>(null);
@@ -112,27 +94,6 @@ export default function App() {
     }
   }, []);
 
-  const loadStudentMatrix = useCallback(() => {
-    if (studentMatrixRequestActive.current || studentMatrixData?.hasMore === false) return;
-    studentMatrixRequestActive.current = true;
-    setIsLoadingStudentMatrix(true);
-    setStudentMatrixError(null);
-    void BetaStorage.loadStudentMatrixData()
-      .then(page => setStudentMatrixData(current => ({
-        members: [...(current?.members || []), ...page.members],
-        hasMore: page.hasMore
-      })))
-      .catch(error => {
-        console.error('Could not load student directory page:', error);
-        setStudentMatrixError(studentDirectoryErrorMessage(error));
-      })
-      .finally(() => {
-        studentMatrixRequestActive.current = false;
-        setIsLoadingStudentMatrix(false);
-      });
-  }, [studentMatrixData?.hasMore]);
-
-
   useEffect(() => {
     BetaStorage.setOnChange(refreshAllData);
     BetaStorage.setOnStorageError(setStorageError);
@@ -141,9 +102,6 @@ export default function App() {
 
   const handleLoginSuccess = (newSession: AuthSession) => {
     BetaStorage.setSessionDataScope(newSession);
-    setStudentMatrixData(null);
-    setStudentMatrixError(null);
-    studentMatrixRequestActive.current = false;
     setSession(newSession);
     refreshAllData();
     setActiveSection(newSession.isOfficer ? 'officer-dash' : 'dashboard');
@@ -154,9 +112,6 @@ export default function App() {
 
   const handleLogout = () => {
     BetaStorage.setSessionDataScope(null);
-    setStudentMatrixData(null);
-    setStudentMatrixError(null);
-    studentMatrixRequestActive.current = false;
     BetaStorage.clearSession();
     setSession(null);
     setActiveSection('dashboard');
@@ -223,10 +178,6 @@ export default function App() {
               meetingPointAwards={meetingPointAwards}
               events={events}
               config={config}
-              studentMatrixData={studentMatrixData}
-              isLoadingStudentMatrix={isLoadingStudentMatrix}
-              studentMatrixError={studentMatrixError}
-              onLoadStudentMatrix={loadStudentMatrix}
               onNavigateToSubmit={() => setActiveSection('submit')}
               onViewProof={setSelectedProofSub}
               onRefreshData={refreshSessionData}
@@ -249,7 +200,7 @@ export default function App() {
           )}
 
           {/* MEMBER ROSTER */}
-          {activeSection === 'roster' && (
+          {session.isOfficer && activeSection === 'roster' && (
             <MemberRoster
               members={members}
               config={config}
@@ -261,7 +212,7 @@ export default function App() {
           )}
 
           {/* FULL POINTS TRACKER MATRIX */}
-          {activeSection === 'tracker' && (
+          {session.isOfficer && activeSection === 'tracker' && (
             <PointsTrackerMatrix
               members={members}
               submissions={submissions}

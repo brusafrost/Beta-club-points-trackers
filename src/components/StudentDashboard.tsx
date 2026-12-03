@@ -25,11 +25,9 @@ import {
   ArrowUpRight,
   HelpCircle,
   Check,
-  User,
   RefreshCw
 } from 'lucide-react';
 import { StudentCommentModal } from './StudentCommentModal';
-import { AllStudentsMatrix } from './AllStudentsMatrix';
 
 interface StudentDashboardProps {
   member: Member;
@@ -37,13 +35,6 @@ interface StudentDashboardProps {
   meetingPointAwards: MeetingPointAward[];
   events: EventItem[];
   config: AppConfig;
-  studentMatrixData: {
-    members: Member[];
-    hasMore: boolean;
-  } | null;
-  isLoadingStudentMatrix: boolean;
-  studentMatrixError: string | null;
-  onLoadStudentMatrix: () => void;
   onNavigateToSubmit: () => void;
   onViewProof: (sub: Submission) => void;
   onRefreshData?: () => Promise<void>;
@@ -56,17 +47,13 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   meetingPointAwards,
   events,
   config,
-  studentMatrixData,
-  isLoadingStudentMatrix,
-  studentMatrixError,
-  onLoadStudentMatrix,
   onNavigateToSubmit,
   onViewProof,
   onRefreshData,
   onDataChanged
 }) => {
   const { showToast } = useToast();
-  const [activeTab, setActiveTab] = useState<'overview' | 'submissions' | 'students'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'submissions'>('overview');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'Approved' | 'Pending' | 'Rejected'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isCommentModalOpen, setIsCommentModalOpen] = useState(false);
@@ -436,22 +423,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               {mySubs.length}
             </span>
           </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('students');
-              onLoadStudentMatrix();
-            }}
-              className={`min-h-11 px-3 sm:px-4 py-2 rounded-lg transition-all flex items-center gap-2 whitespace-nowrap ${
-              activeTab === 'students'
-                ? 'bg-white text-zinc-900 shadow-xs'
-                : 'text-zinc-600 hover:text-zinc-900'
-            }`}
-          >
-            <User className="w-3.5 h-3.5" />
-            <span>All Students & Points</span>
-          </button>
         </div>
 
         {mySubs.length > 0 && (
@@ -658,32 +629,6 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
           </div>
 
-        </div>
-      )}
-
-      {/* TAB X: ALL STUDENTS MATRIX */}
-      {activeTab === 'students' && (
-        <div className="bg-white rounded-2xl p-6 border border-zinc-200 shadow-xs space-y-5">
-          <div>
-            <h2 className="text-lg font-bold text-zinc-900">Student Points Directory</h2>
-            <p className="text-xs text-zinc-500 font-mono">Member names and total points load 25 profiles at a time. Individual service history is private.</p>
-          </div>
-
-          {isLoadingStudentMatrix && <p className="text-sm text-zinc-500">Loading student point records...</p>}
-          {studentMatrixError && <p role="alert" className="text-sm text-red-700">{studentMatrixError}</p>}
-          {studentMatrixData && (
-            <AllStudentsMatrix
-              members={studentMatrixData.members}
-              submissions={[]}
-              events={events}
-              meetingPointAwards={[]}
-              oldTranscriptEntries={[]}
-              viewerMemberId={member.studentId || member.email.toLowerCase().trim()}
-              hasMoreMembers={studentMatrixData.hasMore}
-              isLoadingMoreMembers={isLoadingStudentMatrix}
-              onLoadMoreMembers={onLoadStudentMatrix}
-            />
-          )}
         </div>
       )}
 
