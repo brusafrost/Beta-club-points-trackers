@@ -25,7 +25,8 @@ import {
   ArrowUpRight,
   HelpCircle,
   Check,
-  User
+  User,
+  RefreshCw
 } from 'lucide-react';
 import { StudentCommentModal } from './StudentCommentModal';
 import { AllStudentsMatrix } from './AllStudentsMatrix';
@@ -45,7 +46,8 @@ interface StudentDashboardProps {
   onLoadStudentMatrix: () => void;
   onNavigateToSubmit: () => void;
   onViewProof: (sub: Submission) => void;
-  onRefreshData?: () => void;
+  onRefreshData?: () => Promise<void>;
+  onDataChanged?: () => void;
 }
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
@@ -60,13 +62,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   onLoadStudentMatrix,
   onNavigateToSubmit,
   onViewProof,
-  onRefreshData
+  onRefreshData,
+  onDataChanged
 }) => {
   const { showToast } = useToast();
   const [activeTab, setActiveTab] = useState<'overview' | 'submissions' | 'students'>('overview');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'Approved' | 'Pending' | 'Rejected'>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isCommentModalOpen, setIsCommentModalOpen] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [inquiryPrefill, setInquiryPrefill] = useState<string>('');
 
   const officers = BetaStorage.getOfficers();
@@ -277,6 +281,22 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
         {/* 3 Metric Counts + Action Buttons */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+          <button
+            type="button"
+            disabled={isRefreshing}
+            onClick={async () => {
+              setIsRefreshing(true);
+              try {
+                await onRefreshData?.();
+              } finally {
+                setIsRefreshing(false);
+              }
+            }}
+            className="min-h-10 px-3 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 flex items-center justify-center gap-1.5"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+            Refresh dashboard
+          </button>
           <div className="grid grid-cols-3 gap-1 sm:gap-2.5">
             <div className="min-w-0 bg-zinc-50 p-2 sm:p-3 rounded-xl border border-zinc-200 text-center sm:min-w-[85px]">
               <div className="text-[9px] sm:text-[10px] leading-tight font-mono font-semibold uppercase text-zinc-500">Approved</div>
@@ -958,7 +978,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         isOpen={isCommentModalOpen}
         onClose={() => setIsCommentModalOpen(false)}
         onSubmitted={() => {
-          if (onRefreshData) onRefreshData();
+          onDataChanged?.();
         }}
       />
 

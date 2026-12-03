@@ -1,0 +1,68 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOfficer() {
+      return signedIn() && request.auth.token.role == 'officer';
+    }
+
+    function isStudent(studentId) {
+      return signedIn() && request.auth.token.studentId == studentId;
+    }
+
+    match /members/{memberId} {
+      allow get, list: if isOfficer() || isStudent(resource.data.studentId);
+      allow create, update, delete: if isOfficer();
+    }
+
+    match /submissions/{submissionId} {
+      allow get, list: if isOfficer() || isStudent(resource.data.studentId);
+      allow create: if isOfficer()
+        || (isStudent(request.resource.data.studentId)
+          && request.resource.data.status == 'Pending');
+      allow update: if isOfficer()
+        || (isStudent(resource.data.studentId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['comments']));
+      allow delete: if isOfficer();
+    }
+
+    match /meetingPointAwards/{awardId} {
+      allow get, list: if isOfficer() || isStudent(resource.data.memberId);
+      allow write: if isOfficer();
+    }
+
+    match /oldTranscriptEntries/{entryId} {
+      allow get, list: if isOfficer() || isStudent(resource.data.memberId);
+      allow write: if isOfficer();
+    }
+
+    match /events/{eventId} {
+      allow read: if signedIn();
+      allow write: if isOfficer();
+    }
+
+    match /config/{configId} {
+      allow read: if signedIn();
+      allow write: if isOfficer();
+    }
+
+    match /officers/{officerId} {
+      allow read, write: if isOfficer();
+    }
+
+    match /deletedMembers/{memberId} {
+      allow read, write: if isOfficer();
+    }
+
+    match /auditLogs/{logId} {
+      allow read, write: if isOfficer();
+    }
+
+    match /appMigrations/{migrationId} {
+      allow read, write: if isOfficer();
+    }
+  }
+}

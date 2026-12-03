@@ -141,7 +141,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, storageErr
 
   };
 
-  const handleOfficerSubmit = (e: React.FormEvent) => {
+  const handleOfficerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setSuccessMsg('');
@@ -153,16 +153,20 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, storageErr
       return;
     }
 
-    const res = BetaStorage.loginOfficer(officerCode);
-    if (!res.success) {
-      setErrorMsg(res.error || 'Invalid officer passcode.');
-      setIsLoading(false);
-      return;
-    }
+    try {
+      const res = await BetaStorage.loginOfficer(officerCode);
+      if (!res.success) {
+        setErrorMsg(res.error || 'Invalid officer passcode.');
+        return;
+      }
 
-    const session = BetaStorage.getSession();
-    if (session) onLoginSuccess(session);
-    setIsLoading(false);
+      const session = BetaStorage.getSession();
+      if (session) onLoginSuccess(session);
+    } catch (error) {
+      setErrorMsg(error instanceof Error ? error.message : 'Officer sign-in failed.');
+    } finally {
+      setIsLoading(false);
+    }
   };
 
   return (

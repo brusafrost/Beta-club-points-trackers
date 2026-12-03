@@ -30,10 +30,7 @@ function studentDirectoryErrorMessage(error: unknown): string {
 export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
-  const [config, setConfig] = useState<AppConfig>(() => {
-    BetaStorage.initialize();
-    return BetaStorage.getConfig();
-  });
+  const [config, setConfig] = useState<AppConfig>(() => BetaStorage.getConfig());
   const [members, setMembers] = useState<Member[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [meetingPointAwards, setMeetingPointAwards] = useState<MeetingPointAward[]>([]);
@@ -64,22 +61,56 @@ export default function App() {
     () => BetaStorage.loadOfficerHistoricalSubmissions(),
     []
   );
-  const loadAllOfficerHistory = useCallback(async () => {
-    let hasMore = true;
-    while (hasMore) {
-      const page = await BetaStorage.loadOfficerHistoricalSubmissions();
-      hasMore = page.hasMore;
+  const refreshSessionData = useCallback(async () => {
+    if (!session) return;
+    try {
+      await BetaStorage.loadSessionData(session, true);
+      refreshAllData();
+    } catch (error) {
+      setStorageError(error instanceof Error ? error.message : 'Could not refresh data. Please try again.');
     }
+  }, [session, refreshAllData]);
+
+  const loadOfficerRosterPage = useCallback(async () => {
+    const page = await BetaStorage.loadOfficerRosterPage();
+    setMembers(BetaStorage.getMembers());
+    return page;
   }, []);
 
-  useEffect(() => {
-    if (
-      session?.isOfficer
-      && (activeSection === 'analytics' || activeSection === 'tracker' || selectedHistoryMember)
-    ) {
-      void loadAllOfficerHistory().catch(() => undefined);
+  const loadOfficerPending = useCallback(async () => {
+    const page = await BetaStorage.loadOfficerPendingSubmissions();
+    setSubmissions(BetaStorage.getSubmissions());
+    return page;
+  }, []);
+
+  const loadOfficerCatalogs = useCallback(async () => {
+    await BetaStorage.loadOfficerCatalogs();
+    refreshAllData();
+  }, [refreshAllData]);
+
+  const loadOfficerAdminPage = useCallback(async (
+    collectionName: 'deletedMembers' | 'auditLogs' | 'meetingPointAwards' | 'oldTranscriptEntries'
+  ) => {
+    const page = await BetaStorage.loadOfficerAdminPage(collectionName);
+    refreshAllData();
+    return page;
+  }, [refreshAllData]);
+
+  const loadOfficerHistory = useCallback(async () => {
+    try {
+      await loadOfficerHistoryPage();
+      refreshAllData();
+    } catch (error) {
+      setStorageError(error instanceof Error ? error.message : 'Could not load historical submissions.');
     }
-  }, [session?.isOfficer, activeSection, selectedHistoryMember, loadAllOfficerHistory]);
+  }, [loadOfficerHistoryPage, refreshAllData]);
+  const runOfficerRead = useCallback(async (action: () => Promise<unknown>) => {
+    try {
+      await action();
+    } catch (error) {
+      setStorageError(error instanceof Error ? error.message : 'Could not load the requested data.');
+    }
+  }, []);
 
   const loadStudentMatrix = useCallback(() => {
     if (studentMatrixRequestActive.current || studentMatrixData?.hasMore === false) return;
@@ -102,20 +133,9 @@ export default function App() {
   }, [studentMatrixData?.hasMore]);
 
 
-  // Initialize app
   useEffect(() => {
-    (async () => {
-      BetaStorage.setOnChange(refreshAllData);
-      BetaStorage.setOnStorageError(setStorageError);
-      await BetaStorage.initialize();
-      refreshAllData();
-      const savedSession = BetaStorage.getSession();
-      if (savedSession) {
-        BetaStorage.setSessionDataScope(savedSession);
-        setSession(savedSession);
-        setActiveSection(savedSession.isOfficer ? 'officer-dash' : 'dashboard');
-      }
-    })();
+    BetaStorage.setOnChange(refreshAllData);
+    BetaStorage.setOnStorageError(setStorageError);
   }, [refreshAllData]);
 
 
@@ -127,6 +147,9 @@ export default function App() {
     setSession(newSession);
     refreshAllData();
     setActiveSection(newSession.isOfficer ? 'officer-dash' : 'dashboard');
+    void BetaStorage.loadSessionData(newSession)
+      .then(refreshAllData)
+      .catch(error => setStorageError(error instanceof Error ? error.message : 'Could not load dashboard data.'));
   };
 
   const handleLogout = () => {
@@ -182,6 +205,15 @@ export default function App() {
 
         {/* Main Content Area */}
         <main className="flex-1">
+          {session.isOfficer && (activeSection === 'tracker' || activeSection === 'analytics') && (
+            <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+              <span>Analytics uses explicitly loaded pages only (up to 25 documents per request; 40 per tab session).</span>
+              <button type="button" onClick={() => { void runOfficerRead(loadOfficerRosterPage); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load roster page</button>
+              <button type="button" onClick={() => { void runOfficerRead(loadOfficerHistory); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load history page</button>
+              <button type="button" onClick={() => { void runOfficerRead(() => loadOfficerAdminPage('meetingPointAwards')); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load award page</button>
+              <button type="button" onClick={() => { void runOfficerRead(loadOfficerCatalogs); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load catalogs</button>
+            </div>
+          )}
           
           {/* STUDENT DASHBOARD */}
           {activeSection === 'dashboard' && currentMember && (
@@ -197,7 +229,8 @@ export default function App() {
               onLoadStudentMatrix={loadStudentMatrix}
               onNavigateToSubmit={() => setActiveSection('submit')}
               onViewProof={setSelectedProofSub}
-              onRefreshData={refreshAllData}
+              onRefreshData={refreshSessionData}
+              onDataChanged={refreshAllData}
             />
           )}
 
@@ -223,6 +256,7 @@ export default function App() {
               isOfficer={session.isOfficer}
               onRefresh={refreshAllData}
               onViewHistory={setSelectedHistoryMember}
+              onLoadMore={loadOfficerRosterPage}
             />
           )}
 
@@ -263,6 +297,10 @@ export default function App() {
               onViewProof={setSelectedProofSub}
               onViewMemberHistory={setSelectedHistoryMember}
               onLoadOfficerHistory={loadOfficerHistoryPage}
+              onLoadOfficerPending={loadOfficerPending}
+              onLoadOfficerRosterPage={loadOfficerRosterPage}
+              onLoadOfficerCatalogs={loadOfficerCatalogs}
+              onLoadOfficerAdminPage={loadOfficerAdminPage}
             />
           )}
 

@@ -28,6 +28,7 @@ interface MemberRosterProps {
   config: AppConfig;
   isOfficer: boolean;
   onRefresh: () => void;
+  onLoadMore?: () => Promise<{ members: Member[]; hasMore: boolean }>;
   onSelectMember?: (member: Member) => void;
   onViewHistory?: (member: Member) => void;
 }
@@ -39,6 +40,7 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
   config,
   isOfficer,
   onRefresh,
+  onLoadMore,
   onViewHistory
 }) => {
   const { showToast } = useToast();
@@ -48,6 +50,9 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
   const [sortField, setSortField] = useState<'name' | 'points' | 'grade' | 'id'>('name');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
   const [page, setPage] = useState<number>(1);
+  const [hasMoreRecords, setHasMoreRecords] = useState<boolean>(isOfficer);
+  const [loadingMoreRecords, setLoadingMoreRecords] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const pageSize = 25;
 
   // Inline edit state
@@ -63,6 +68,7 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
   const [showBulkModal, setShowBulkModal] = useState<boolean>(false);
   const [bulkText, setBulkText] = useState<string>('');
   const [bulkResult, setBulkResult] = useState<{ added: number; updated: number; merged: number } | null>(null);
+  const [isImporting, setIsImporting] = useState(false);
 
   const cap = config.pointCap || 40;
   const nearCapThreshold = cap * 0.75;
@@ -176,6 +182,20 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
 
   const hasActiveFilters = search.trim() !== '' || gradeFilter !== 'ALL' || statusFilter !== 'ALL';
 
+  const loadMoreRecords = async () => {
+    if (!onLoadMore || loadingMoreRecords) return;
+    setLoadingMoreRecords(true);
+    setLoadError(null);
+    try {
+      const result = await onLoadMore();
+      setHasMoreRecords(result.hasMore);
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : 'Could not load more roster records.');
+    } finally {
+      setLoadingMoreRecords(false);
+    }
+  };
+
   const resetAllFilters = () => {
     setSearch('');
     setGradeFilter('ALL');
@@ -238,17 +258,28 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
     onRefresh();
   };
 
-  const handleBulkImport = () => {
-    if (!bulkText.trim()) return;
-    const res = BetaStorage.bulkImportMembers(bulkText);
-    setBulkResult(res);
-    setBulkText('');
-    showToast({
-      title: 'Roster Import Complete',
-      message: `Added ${res.added} new members, updated ${res.updated} existing records.`,
-      type: 'success'
-    });
-    onRefresh();
+  const handleBulkImport = async () => {
+    if (!bulkText.trim() || isImporting) return;
+    setIsImporting(true);
+    try {
+      const res = await BetaStorage.bulkImportMembers(bulkText);
+      setBulkResult(res);
+      setBulkText('');
+      showToast({
+        title: 'Roster Import Complete',
+        message: `Added ${res.added} new members, updated ${res.updated} existing records.`,
+        type: 'success'
+      });
+      onRefresh();
+    } catch (error) {
+      showToast({
+        title: 'Roster Import Failed',
+        message: error instanceof Error ? error.message : 'Could not import roster records. Please retry.',
+        type: 'error'
+      });
+    } finally {
+      setIsImporting(false);
+    }
   };
 
   const exportRosterCSV = () => {
@@ -844,6 +875,16 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
             )}
           </div>
           <div className="flex items-center gap-1.5">
+            {isOfficer && onLoadMore && hasMoreRecords && (
+              <button
+                type="button"
+                onClick={() => { void loadMoreRecords(); }}
+                disabled={loadingMoreRecords}
+                className="px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 disabled:opacity-40"
+              >
+                {loadingMoreRecords ? 'Loading…' : members.length ? 'Load 25 more' : 'Load roster'}
+              </button>
+            )}
             <button
               type="button"
               disabled={page <= 1}
@@ -863,6 +904,7 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
             </button>
           </div>
         </div>
+        {loadError && <p role="alert" className="px-3 pb-3 text-xs text-red-700">{loadError}</p>}
       </div>
 
       {/* Bulk Import Modal */}
@@ -917,9 +959,10 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
               <button
                 type="button"
                 onClick={handleBulkImport}
+                disabled={isImporting}
                 className="px-4 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-lg text-xs font-semibold cursor-pointer"
               >
-                Import Members
+                {isImporting ? 'Importing...' : 'Import Members'}
               </button>
             </div>
           </div>

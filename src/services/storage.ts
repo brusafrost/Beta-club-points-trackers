@@ -1,11 +1,11 @@
 
 import { Member, DeletedMember, AuditLog, Submission, EventItem, Officer, AppConfig, AuthSession, SubmissionStatus, MeetingPointAward, OldTranscriptEntry } from '../types';
-import { collection, doc, setDoc, deleteDoc, onSnapshot, writeBatch, getDocs, getDoc, limit, query, runTransaction, where, or, orderBy, startAfter, type DocumentData, type QueryDocumentSnapshot } from 'firebase/firestore';
+import { collection, doc, setDoc, deleteDoc, writeBatch, limit, query, runTransaction, where, or, and, orderBy, startAfter, documentId, sum } from 'firebase/firestore';
 import { db } from '../firebase';
+import { clearSessionCache, clearSessionCachePrefix, getSessionCache, getSessionReadBudget, setSessionCache, setSessionReadBudgetRole, trackedGetAggregate, trackedGetDoc, trackedGetDocs, trackedTransactionGet } from './firestoreReadBudget';
 import { awardBulkMeetingPoints } from './bulkMeetingPoints';
 import { parseOldTranscriptImportText } from '../utils/oldTranscriptImportParser';
 import { saveOfficerPointEntry } from './officerPointEntries';
-import { migrateLegacyManualPoints } from './manualPointMigration';
 import { submissionBelongsToMember } from '../utils/submissionBelongsToMember';
 import { resolveServiceActivityType } from '../utils/serviceActivityType';
 import { deleteEventCategory, updateEventCategory } from './eventCatalog';
@@ -20,33 +20,38 @@ let localOldTranscriptEntries: OldTranscriptEntry[] = [];
 let localSubmissions: Submission[] = [];
 let officerHistoricalSubmissions: Submission[] = [];
 let officerHistoricalSubmissionsPromise: Promise<{ hasMore: boolean; loaded: number }> | null = null;
-let officerHistoricalSubmissionsCursor: QueryDocumentSnapshot<DocumentData> | null = null;
+let officerHistoricalSubmissionsCursor: string | null = null;
 let officerHistoricalSubmissionsHasMore = true;
 let localEvents: EventItem[] = [];
 let localOfficers: Officer[] = [];
-let manualPointMigrationStarted = false;
-let transcriptEntriesUnsubscribe: (() => void) | null = null;
 let transcriptEntriesScope: string | null = null;
-let meetingPointAwardsUnsubscribe: (() => void) | null = null;
 let meetingPointAwardsScope: string | null = null;
-let submissionsUnsubscribe: (() => void) | null = null;
 let submissionsScope: string | null = null;
-let officerCollectionsUnsubscribes: (() => void)[] = [];
-let officerCollectionsEnabled = false;
-let memberUnsubscribe: (() => void) | null = null;
 let memberScope: string | null = null;
-let sessionCollectionsEnabled = false;
 let studentMatrixDataPromise: Promise<{
   members: Member[];
   hasMore: boolean;
 }> | null = null;
-let studentDirectoryCursor: QueryDocumentSnapshot<DocumentData> | null = null;
 let studentDirectoryScope: string | null = null;
 let studentDirectoryHasMore = true;
-let catalogCacheAt = 0;
 let catalogCache: { events: EventItem[]; officers: Officer[] } | null = null;
-const CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
-const CATALOG_CACHE_KEY = 'betaclub_catalog_cache_v1';
+let officerRosterCursor: { name: string; id: string } | null = null;
+let officerRosterHasMore = true;
+let pendingSubmissionCursor: string | null = null;
+let pendingSubmissionsHaveMore = true;
+let studentDirectoryCursor: { name: string; id: string } | null = null;
+const adminCursors: Record<string, { value: string; id: string } | null> = {
+  deletedMembers: null,
+  auditLogs: null,
+  meetingPointAwards: null,
+  oldTranscriptEntries: null
+};
+const adminHasMore: Record<string, boolean> = {
+  deletedMembers: true,
+  auditLogs: true,
+  meetingPointAwards: true,
+  oldTranscriptEntries: true
+};
 let localConfig: AppConfig = {
   pointCap: 40,
   hoursRate: 1,
@@ -60,7 +65,6 @@ let localConfig: AppConfig = {
 const DEFAULT_OFFICER_CODE = 'beta4216';
 let onChangeCallback: (() => void) | null = null;
 let onStorageErrorCallback: ((message: string) => void) | null = null;
-let initialized = false;
 
 function triggerChange() {
   if (onChangeCallback) onChangeCallback();
@@ -79,41 +83,12 @@ function reportFirestoreError(operation: string, error: unknown): void {
   onStorageErrorCallback?.(message);
 }
 
-function mergeOfficerPendingSubmissions(pending: Submission[]): void {
-  const pendingIds = new Set(pending.map(submission => submission.id));
-  const removedPendingIds = localSubmissions
-    .filter(submission => submission.status === 'Pending' && !pendingIds.has(submission.id))
-    .map(submission => submission.id);
-  const merged = new Map(
-    localSubmissions
-      .filter(submission => submission.status !== 'Pending')
-      .map(submission => [submission.id, submission])
-  );
-  officerHistoricalSubmissions.forEach(submission => merged.set(submission.id, submission));
-  pending.forEach(submission => merged.set(submission.id, submission));
-  localSubmissions = [...merged.values()].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-  triggerChange();
-
-  if (removedPendingIds.length > 0) {
-    void Promise.all(removedPendingIds.map(id => getDoc(doc(db, 'submissions', id))))
-      .then(snapshots => {
-        snapshots.forEach(snapshot => {
-          officerHistoricalSubmissions = officerHistoricalSubmissions.filter(submission => submission.id !== snapshot.id);
-          if (snapshot.exists()) {
-            officerHistoricalSubmissions.push(snapshot.data() as Submission);
-          }
-        });
-        const latest = new Map(localSubmissions.map(submission => [submission.id, submission]));
-        removedPendingIds.forEach(id => latest.delete(id));
-        officerHistoricalSubmissions.forEach(submission => latest.set(submission.id, submission));
-        localSubmissions = [...latest.values()].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-        triggerChange();
-      })
-      .catch(error => reportFirestoreError('Could not refresh a reviewed submission', error));
-  }
-}
-
 function upsertLocalSubmission(submission: Submission): void {
+  const member = localMembers.find(profile => profile.studentId === submission.studentId
+    || profile.email.toLowerCase() === submission.studentEmail.toLowerCase());
+  if (member) clearSessionCache(`student-dashboard-${member.id}`);
+  clearSessionCachePrefix('officer-pending-');
+  clearSessionCachePrefix('officer-history-');
   localSubmissions = [
     ...localSubmissions.filter(existing => existing.id !== submission.id),
     submission
@@ -128,77 +103,41 @@ function upsertLocalSubmission(submission: Submission): void {
 }
 
 function removeLocalSubmission(submissionId: string): void {
+  const removed = localSubmissions.find(submission => submission.id === submissionId);
+  if (removed) {
+    const member = localMembers.find(profile => profile.studentId === removed.studentId
+      || profile.email.toLowerCase() === removed.studentEmail.toLowerCase());
+    if (member) clearSessionCache(`student-dashboard-${member.id}`);
+  }
+  clearSessionCachePrefix('officer-pending-');
+  clearSessionCachePrefix('officer-history-');
   localSubmissions = localSubmissions.filter(submission => submission.id !== submissionId);
   officerHistoricalSubmissions = officerHistoricalSubmissions.filter(submission => submission.id !== submissionId);
   triggerChange();
 }
 
-function getCatalogCache(): { events: EventItem[]; officers: Officer[] } | null {
-  if (catalogCache && Date.now() - catalogCacheAt < CATALOG_CACHE_TTL_MS) return catalogCache;
-  if (typeof window === 'undefined') return null;
-
-  try {
-    const saved = localStorage.getItem(CATALOG_CACHE_KEY);
-    if (!saved) return null;
-    const cache = JSON.parse(saved) as {
-      savedAt?: number;
-      events?: EventItem[];
-      officers?: Officer[];
-    };
-    if (
-      !Number.isFinite(cache.savedAt)
-      || Date.now() - Number(cache.savedAt) >= CATALOG_CACHE_TTL_MS
-      || !Array.isArray(cache.events)
-      || !Array.isArray(cache.officers)
-    ) {
-      localStorage.removeItem(CATALOG_CACHE_KEY);
-      return null;
-    }
-    catalogCache = { events: cache.events, officers: cache.officers };
-    catalogCacheAt = Number(cache.savedAt);
-    return catalogCache;
-  } catch (error) {
-    console.warn('Could not read the cached event and officer lists:', error);
-    return null;
-  }
-}
-
 function saveCatalogCache(cache: { events: EventItem[]; officers: Officer[] }): void {
   catalogCache = cache;
-  catalogCacheAt = Date.now();
-  if (typeof window === 'undefined') return;
-
-  try {
-    localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify({
-      savedAt: catalogCacheAt,
-      ...cache
-    }));
-  } catch (error) {
-    console.warn('Could not save the event and officer lists to local cache:', error);
-  }
+  setSessionCache('catalogs', cache);
 }
 
-async function getApprovedSubmissionsForMember(member: Member): Promise<Submission[]> {
-  const snapshot = member.studentId
-    ? await getDocs(query(
-      collection(db, 'submissions'),
-      or(
+async function getApprovedPointsForMember(member: Member): Promise<number> {
+  const memberFilters = member.studentId
+    ? or(
       where('studentEmail', '==', member.email.toLowerCase()),
       where('studentId', '==', member.studentId)
-      )
-    ))
-    : await getDocs(query(
-      collection(db, 'submissions'),
-      where('studentEmail', '==', member.email.toLowerCase())
-    ));
-  const uniqueSubmissions = new Map<string, Submission>();
-  snapshot.docs.forEach(document => {
-    const submission = document.data() as Submission;
-    if (submission.status === 'Approved' && submissionBelongsToMember(submission, member)) {
-      uniqueSubmissions.set(document.id, submission);
-    }
+    )
+    : where('studentEmail', '==', member.email.toLowerCase());
+  const result = await trackedGetAggregate(query(
+    collection(db, 'submissions'),
+    and(memberFilters, where('status', '==', 'Approved')),
+  ), { totalPoints: sum('points') }, {
+    file: 'storage.ts',
+    functionName: 'getApprovedPointsForMember',
+    collection: 'submissions',
+    maximum: 1
   });
-  return [...uniqueSubmissions.values()];
+  return Number(result.data().totalPoints || 0);
 }
 
 export class BetaStorage {
@@ -210,36 +149,323 @@ export class BetaStorage {
     onStorageErrorCallback = cb;
   }
 
-  public static async initialize(): Promise<void> {
-    if (initialized) return;
-    initialized = true;
-    if (typeof window === 'undefined') return;
+  public static async initialize(force = false): Promise<void> {
+    const cached = force ? null : getSessionCache<AppConfig>('config');
+    if (cached) {
+      localConfig = cached;
+      triggerChange();
+      return;
+    }
 
     try {
-      const snap = await getDoc(doc(db, 'config', 'main'));
+      const snap = await trackedGetDoc(doc(db, 'config', 'main'), {
+        file: 'storage.ts',
+        functionName: 'initialize',
+        collection: 'config',
+        maximum: 1
+      });
       if (snap.exists()) {
         const savedConfig = snap.data();
         const schoolName = savedConfig.schoolName === 'Anytown High School'
           ? 'Grayson High School'
           : savedConfig.schoolName || localConfig.schoolName;
         localConfig = { ...localConfig, ...savedConfig, pointCap: 40, schoolName } as AppConfig;
-        const configUpdates: Partial<AppConfig> = {};
-        if (savedConfig.pointCap !== 40) configUpdates.pointCap = 40;
-        if (savedConfig.schoolName !== schoolName) configUpdates.schoolName = schoolName;
-        if (localConfig.academicYear === '2023-2024') {
-          localConfig = { ...localConfig, academicYear: '2026-2027' };
-          configUpdates.academicYear = '2026-2027';
-        }
-        if (Object.keys(configUpdates).length > 0) {
-          await setDoc(doc(db, 'config', 'main'), configUpdates, { merge: true });
-        }
+        setSessionCache('config', localConfig);
       } else {
-        await setDoc(doc(db, 'config', 'main'), localConfig);
+        setSessionCache('config', localConfig);
       }
       triggerChange();
     } catch (error) {
       reportFirestoreError('Could not load Firestore app configuration', error);
+      throw error;
     }
+  }
+
+  public static async loadSessionData(session: AuthSession, force = false): Promise<void> {
+    await this.initialize(force);
+    if (session.isOfficer) return;
+
+    const cacheKey = `student-dashboard-${session.memberId}`;
+    if (force) clearSessionCache(cacheKey);
+    const cached = force ? null : getSessionCache<{
+      submissions: Submission[];
+      awards: MeetingPointAward[];
+      transcript: OldTranscriptEntry[];
+    }>(cacheKey);
+    if (cached) {
+      localSubmissions = cached.submissions;
+      localMeetingPointAwards = cached.awards;
+      localOldTranscriptEntries = cached.transcript;
+      triggerChange();
+      return;
+    }
+
+    const member = localMembers.find(profile => profile.id === session.memberId);
+    if (!member) {
+      const memberSnapshot = await trackedGetDoc(doc(db, 'members', session.memberId), {
+        file: 'storage.ts',
+        functionName: 'loadSessionData',
+        collection: 'members',
+        maximum: 1
+      });
+      if (!memberSnapshot.exists()) throw new Error('The student profile could not be found.');
+      localMembers = [memberSnapshot.data() as Member];
+    }
+
+    const budget = getSessionReadBudget().remaining;
+    let remaining = budget;
+    const submissionLimit = Math.min(15, remaining);
+    if (submissionLimit > 0) {
+      const submissionQuery = query(
+        collection(db, 'submissions'),
+        or(
+          where('studentEmail', '==', session.email.trim().toLowerCase()),
+          where('studentId', '==', session.memberId)
+        ),
+        limit(submissionLimit)
+      );
+      const snapshot = await trackedGetDocs(submissionQuery, {
+        file: 'storage.ts',
+        functionName: 'loadSessionData',
+        collection: 'submissions',
+        maximum: submissionLimit
+      });
+      localSubmissions = snapshot.docs.map(document => document.data() as Submission);
+      remaining = getSessionReadBudget().remaining;
+    }
+
+    const awardsLimit = Math.min(5, remaining);
+    if (awardsLimit > 0) {
+      const snapshot = await trackedGetDocs(query(
+        collection(db, 'meetingPointAwards'),
+        where('memberId', '==', session.memberId),
+        limit(awardsLimit)
+      ), {
+        file: 'storage.ts',
+        functionName: 'loadSessionData',
+        collection: 'meetingPointAwards',
+        maximum: awardsLimit
+      });
+      localMeetingPointAwards = snapshot.docs.map(document => document.data() as MeetingPointAward);
+      remaining = getSessionReadBudget().remaining;
+    }
+
+    const transcriptLimit = Math.min(3, remaining);
+    if (transcriptLimit > 0) {
+      const snapshot = await trackedGetDocs(query(
+        collection(db, 'oldTranscriptEntries'),
+        where('memberId', '==', session.memberId),
+        limit(transcriptLimit)
+      ), {
+        file: 'storage.ts',
+        functionName: 'loadSessionData',
+        collection: 'oldTranscriptEntries',
+        maximum: transcriptLimit
+      });
+      localOldTranscriptEntries = snapshot.docs.map(document => document.data() as OldTranscriptEntry);
+    }
+
+    setSessionCache(cacheKey, {
+      submissions: localSubmissions,
+      awards: localMeetingPointAwards,
+      transcript: localOldTranscriptEntries
+    });
+    triggerChange();
+  }
+
+  public static async loadOfficerPendingSubmissions(force = false): Promise<{ hasMore: boolean; loaded: number }> {
+    if (force) {
+      localSubmissions = localSubmissions.filter(submission => submission.status !== 'Pending');
+      pendingSubmissionCursor = null;
+      pendingSubmissionsHaveMore = true;
+    }
+    if (!pendingSubmissionsHaveMore) return { hasMore: false, loaded: 0 };
+    const pageNumber = localSubmissions.filter(submission => submission.status === 'Pending').length;
+    const key = `officer-pending-${pageNumber}`;
+    const cached = force ? null : getSessionCache<{ submissions: Submission[]; hasMore: boolean; cursor?: string }>(key);
+    if (cached) {
+      localSubmissions = [...localSubmissions, ...cached.submissions.filter(submission => !localSubmissions.some(existing => existing.id === submission.id))];
+      pendingSubmissionCursor = cached.cursor || null;
+      pendingSubmissionsHaveMore = cached.hasMore;
+      triggerChange();
+      return { hasMore: cached.hasMore, loaded: cached.submissions.length };
+    }
+    if (force) clearSessionCache(key);
+    const pageSize = Math.min(25, getSessionReadBudget().remaining);
+    if (pageSize < 1) throw new Error('The Firestore read budget is exhausted for this tab session.');
+    let pendingQuery = query(
+      collection(db, 'submissions'),
+      where('status', '==', 'Pending'),
+      orderBy(documentId(), 'desc'),
+      limit(pageSize)
+    );
+    if (pendingSubmissionCursor) {
+      pendingQuery = query(pendingQuery, startAfter(pendingSubmissionCursor));
+    }
+    const snapshot = await trackedGetDocs(pendingQuery, {
+      file: 'storage.ts',
+      functionName: 'loadOfficerPendingSubmissions',
+      collection: 'submissions',
+      maximum: pageSize
+    });
+    const lastPending = snapshot.docs.at(-1);
+    pendingSubmissionCursor = lastPending?.id || pendingSubmissionCursor;
+    pendingSubmissionsHaveMore = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
+    const pageSubmissions = snapshot.docs.map(document => document.data() as Submission);
+    localSubmissions = [...localSubmissions, ...pageSubmissions.filter(submission => !localSubmissions.some(existing => existing.id === submission.id))];
+    setSessionCache(key, { submissions: pageSubmissions, hasMore: pendingSubmissionsHaveMore, cursor: pendingSubmissionCursor || undefined });
+    triggerChange();
+    return { hasMore: pendingSubmissionsHaveMore, loaded: snapshot.size };
+  }
+
+  public static async loadOfficerRosterPage(force = false): Promise<{ members: Member[]; hasMore: boolean }> {
+    if (force) {
+      localMembers = [];
+      officerRosterCursor = null;
+      officerRosterHasMore = true;
+    }
+    if (!officerRosterHasMore) return { members: [], hasMore: false };
+    const pageNumber = localMembers.length;
+    const key = `officer-roster-${pageNumber}`;
+    const cached = force ? null : getSessionCache<{ members: Member[]; hasMore: boolean; cursor?: { name: string; id: string } }>(key);
+    if (cached) {
+      localMembers = [...localMembers, ...cached.members.filter(member => !localMembers.some(existing => existing.id === member.id))];
+      officerRosterCursor = cached.cursor || null;
+      officerRosterHasMore = cached.hasMore;
+      triggerChange();
+      return { members: cached.members, hasMore: cached.hasMore };
+    }
+    if (force) clearSessionCache(key);
+    const pageSize = Math.min(25, getSessionReadBudget().remaining);
+    if (pageSize < 1) throw new Error('The Firestore read budget is exhausted for this tab session.');
+    let rosterQuery = query(
+      collection(db, 'members'),
+      orderBy('name'),
+      orderBy(documentId()),
+      limit(pageSize)
+    );
+    if (officerRosterCursor) {
+      rosterQuery = query(rosterQuery, startAfter(officerRosterCursor.name, officerRosterCursor.id));
+    }
+    const snapshot = await trackedGetDocs(rosterQuery, {
+      file: 'storage.ts',
+      functionName: 'loadOfficerRosterPage',
+      collection: 'members',
+      maximum: pageSize
+    });
+    const lastDocument = snapshot.docs.at(-1);
+    officerRosterCursor = lastDocument
+      ? { name: String(lastDocument.data().name || ''), id: lastDocument.id }
+      : officerRosterCursor;
+    officerRosterHasMore = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
+    const pageMembers = snapshot.docs.map(document => document.data() as Member);
+    localMembers = [...localMembers, ...pageMembers.filter(member => !localMembers.some(existing => existing.id === member.id))];
+    setSessionCache(key, { members: pageMembers, hasMore: officerRosterHasMore, cursor: officerRosterCursor });
+    triggerChange();
+    return { members: pageMembers, hasMore: officerRosterHasMore };
+  }
+
+  public static async loadOfficerCatalogs(force = false): Promise<void> {
+    const cached = force ? null : getSessionCache<{ events: EventItem[]; officers: Officer[] }>('catalogs');
+    if (cached) {
+      localEvents = cached.events;
+      localOfficers = cached.officers;
+      catalogCache = cached;
+      triggerChange();
+      return;
+    }
+    if (force) clearSessionCache('catalogs');
+    const pageSize = Math.min(25, Math.floor(getSessionReadBudget().remaining / 2));
+    if (pageSize < 1) throw new Error('The Firestore read budget does not have room for both catalogs.');
+    const [events, officers] = await Promise.all([
+      trackedGetDocs(query(collection(db, 'events'), orderBy('name'), limit(pageSize)), {
+        file: 'storage.ts',
+        functionName: 'loadOfficerCatalogs',
+        collection: 'events',
+        maximum: pageSize
+      }),
+      trackedGetDocs(query(collection(db, 'officers'), orderBy('email'), limit(pageSize)), {
+        file: 'storage.ts',
+        functionName: 'loadOfficerCatalogs',
+        collection: 'officers',
+        maximum: pageSize
+      })
+    ]);
+    catalogCache = {
+      events: events.docs.map(document => document.data() as EventItem),
+      officers: officers.docs.map(document => document.data() as Officer)
+    };
+    localEvents = catalogCache.events;
+    localOfficers = catalogCache.officers;
+    setSessionCache('catalogs', catalogCache);
+    triggerChange();
+  }
+
+  public static async loadOfficerAdminPage(
+    collectionName: 'deletedMembers' | 'auditLogs' | 'meetingPointAwards' | 'oldTranscriptEntries',
+    force = false
+  ): Promise<{ hasMore: boolean; loaded: number }> {
+    const target = collectionName === 'deletedMembers'
+      ? localDeletedMembers
+      : collectionName === 'auditLogs'
+        ? localAuditLogs
+        : collectionName === 'meetingPointAwards'
+          ? localMeetingPointAwards
+          : localOldTranscriptEntries;
+    const pageNumber = target.length;
+    const key = `officer-${collectionName}-${pageNumber}`;
+    const cached = force
+      ? null
+      : getSessionCache<{ rows: Array<DeletedMember | AuditLog | MeetingPointAward | OldTranscriptEntry>; hasMore: boolean; cursor?: { value: string; id: string } }>(key);
+    if (cached) {
+      if (collectionName === 'deletedMembers') localDeletedMembers.push(...cached.rows as DeletedMember[]);
+      if (collectionName === 'auditLogs') localAuditLogs.push(...cached.rows as AuditLog[]);
+      if (collectionName === 'meetingPointAwards') localMeetingPointAwards.push(...cached.rows as MeetingPointAward[]);
+      if (collectionName === 'oldTranscriptEntries') localOldTranscriptEntries.push(...cached.rows as OldTranscriptEntry[]);
+      adminCursors[collectionName] = cached.cursor || null;
+      adminHasMore[collectionName] = cached.hasMore;
+      triggerChange();
+      return { hasMore: cached.hasMore, loaded: cached.rows.length };
+    }
+    if (force) clearSessionCache(key);
+    if (!adminHasMore[collectionName]) return { hasMore: false, loaded: 0 };
+
+    const pageSize = Math.min(25, getSessionReadBudget().remaining);
+    if (pageSize < 1) throw new Error('The Firestore read budget is exhausted for this tab session.');
+    const orderField = collectionName === 'deletedMembers'
+      ? 'deletedAt'
+      : collectionName === 'auditLogs'
+        ? 'timestamp'
+        : collectionName === 'meetingPointAwards'
+          ? 'timestamp'
+          : 'importedAt';
+    let pageQuery = query(
+      collection(db, collectionName),
+      orderBy(orderField, 'desc'),
+      orderBy(documentId(), 'desc'),
+      limit(pageSize)
+    );
+    const cursor = adminCursors[collectionName];
+    if (cursor) pageQuery = query(pageQuery, startAfter(cursor.value, cursor.id));
+    const snapshot = await trackedGetDocs(pageQuery, {
+      file: 'storage.ts',
+      functionName: 'loadOfficerAdminPage',
+      collection: collectionName,
+      maximum: pageSize
+    });
+    const last = snapshot.docs.at(-1);
+    adminCursors[collectionName] = last
+      ? { value: String(last.get(orderField) || ''), id: last.id }
+      : cursor;
+    adminHasMore[collectionName] = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
+    const rows = snapshot.docs.map(document => document.data()) as Array<DeletedMember | AuditLog | MeetingPointAward | OldTranscriptEntry>;
+    if (collectionName === 'deletedMembers') localDeletedMembers.push(...rows as DeletedMember[]);
+    if (collectionName === 'auditLogs') localAuditLogs.push(...rows as AuditLog[]);
+    if (collectionName === 'meetingPointAwards') localMeetingPointAwards.push(...rows as MeetingPointAward[]);
+    if (collectionName === 'oldTranscriptEntries') localOldTranscriptEntries.push(...rows as OldTranscriptEntry[]);
+    setSessionCache(key, { rows, hasMore: adminHasMore[collectionName], cursor: adminCursors[collectionName] });
+    triggerChange();
+    return { hasMore: adminHasMore[collectionName], loaded: rows.length };
   }
 
   // ---- SYNCHRONOUS GETTERS ----
@@ -251,21 +477,48 @@ export class BetaStorage {
   public static loadOfficerHistoricalSubmissions(): Promise<{ hasMore: boolean; loaded: number }> {
     if (!officerHistoricalSubmissionsHasMore) return Promise.resolve({ hasMore: false, loaded: 0 });
     if (officerHistoricalSubmissionsPromise) return officerHistoricalSubmissionsPromise;
+    const pageNumber = officerHistoricalSubmissions.length;
+    const cacheKey = `officer-history-${pageNumber}`;
+    const cached = getSessionCache<{ rows: Submission[]; hasMore: boolean; cursor?: string }>(cacheKey);
+    if (cached) {
+      officerHistoricalSubmissions = [...officerHistoricalSubmissions, ...cached.rows];
+      officerHistoricalSubmissionsCursor = cached.cursor || null;
+      officerHistoricalSubmissionsHasMore = cached.hasMore;
+      const merged = new Map(localSubmissions.map(submission => [submission.id, submission]));
+      officerHistoricalSubmissions.forEach(submission => merged.set(submission.id, submission));
+      localSubmissions = [...merged.values()].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      triggerChange();
+      return Promise.resolve({ hasMore: cached.hasMore, loaded: cached.rows.length });
+    }
+    const pageSize = Math.min(25, getSessionReadBudget().remaining);
+    if (pageSize < 1) return Promise.reject(new Error('The Firestore read budget is exhausted for this tab session.'));
     let historyQuery = query(
       collection(db, 'submissions'),
       where('status', 'in', ['Approved', 'Rejected']),
-      limit(25)
+      orderBy(documentId(), 'desc'),
+      limit(pageSize)
     );
     if (officerHistoricalSubmissionsCursor) {
       historyQuery = query(historyQuery, startAfter(officerHistoricalSubmissionsCursor));
     }
-    officerHistoricalSubmissionsPromise = getDocs(historyQuery).then(snapshot => {
-      officerHistoricalSubmissionsCursor = snapshot.docs.at(-1) || officerHistoricalSubmissionsCursor;
-      officerHistoricalSubmissionsHasMore = snapshot.size === 25;
+    officerHistoricalSubmissionsPromise = trackedGetDocs(historyQuery, {
+      file: 'storage.ts',
+      functionName: 'loadOfficerHistoricalSubmissions',
+      collection: 'submissions',
+      maximum: pageSize
+    }).then(snapshot => {
+      const lastHistorical = snapshot.docs.at(-1);
+      officerHistoricalSubmissionsCursor = lastHistorical?.id || officerHistoricalSubmissionsCursor;
+      officerHistoricalSubmissionsHasMore = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
       const newSubmissions = snapshot.docs.map(document => document.data() as Submission);
       officerHistoricalSubmissions = [
         ...new Map([...officerHistoricalSubmissions, ...newSubmissions].map(submission => [submission.id, submission])).values()
       ];
+      setSessionCache(cacheKey, {
+        rows: newSubmissions,
+        hasMore: officerHistoricalSubmissionsHasMore,
+        cursor: officerHistoricalSubmissionsCursor || undefined
+      });
       const merged = new Map(localSubmissions.map(submission => [submission.id, submission]));
       officerHistoricalSubmissions.forEach(submission => merged.set(submission.id, submission));
       localSubmissions = [...merged.values()].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
@@ -289,21 +542,51 @@ export class BetaStorage {
   }> {
     if (!studentMatrixDataPromise) {
       if (!studentDirectoryHasMore) return Promise.resolve({ members: [], hasMore: false });
+      const cached = studentDirectoryCursor
+        ? null
+        : getSessionCache<{ members: Member[]; hasMore: boolean; cursor?: { name: string; id: string } }>('student-matrix-page-0');
+      if (cached) {
+        studentDirectoryHasMore = cached.hasMore;
+        studentDirectoryCursor = cached.cursor || null;
+        const request = Promise.resolve(cached);
+        studentMatrixDataPromise = request;
+        return request.finally(() => {
+          if (studentMatrixDataPromise === request) studentMatrixDataPromise = null;
+        });
+      }
+      const pageSize = Math.min(25, getSessionReadBudget().remaining);
+      if (pageSize < 1) return Promise.reject(new Error('The Firestore read budget is exhausted for this tab session.'));
       let membersQuery = query(
         collection(db, 'members'),
         orderBy('name'),
-        limit(25)
+        orderBy(documentId()),
+        limit(pageSize)
       );
       if (studentDirectoryCursor) {
-        membersQuery = query(membersQuery, startAfter(studentDirectoryCursor));
+        membersQuery = query(membersQuery, startAfter(studentDirectoryCursor.name, studentDirectoryCursor.id));
       }
-      const request = getDocs(membersQuery).then(snapshot => {
-        studentDirectoryCursor = snapshot.docs.at(-1) || studentDirectoryCursor;
-        studentDirectoryHasMore = snapshot.size === 25;
-        return {
+      const request = trackedGetDocs(membersQuery, {
+        file: 'storage.ts',
+        functionName: 'loadStudentMatrixData',
+        collection: 'members',
+        maximum: pageSize
+      }).then(snapshot => {
+        const lastMember = snapshot.docs.at(-1);
+        studentDirectoryCursor = lastMember
+          ? { name: String(lastMember.data().name || ''), id: lastMember.id }
+          : studentDirectoryCursor;
+        studentDirectoryHasMore = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
+        const page = {
           members: snapshot.docs.map(document => document.data() as Member),
           hasMore: studentDirectoryHasMore
         };
+        if (page.members.length > 0) {
+          setSessionCache('student-matrix-page-0', {
+            ...page,
+            cursor: studentDirectoryCursor || undefined
+          });
+        }
+        return page;
       });
       studentMatrixDataPromise = request;
       return request.finally(() => {
@@ -318,8 +601,7 @@ export class BetaStorage {
   }
   public static setSessionDataScope(session: AuthSession | null): void {
     const isOfficer = session?.isOfficer === true;
-    this.setTranscriptEntriesScope(session?.memberId, isOfficer);
-
+    setSessionReadBudgetRole(isOfficer);
     const nextMemberScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
     if (studentDirectoryScope !== nextMemberScope) {
       studentDirectoryScope = nextMemberScope;
@@ -328,165 +610,36 @@ export class BetaStorage {
       studentMatrixDataPromise = null;
     }
     if (nextMemberScope !== memberScope) {
-      memberUnsubscribe?.();
-      memberUnsubscribe = null;
       memberScope = nextMemberScope;
       localMembers = [];
-
-      if (session && !isOfficer && session.memberId) {
-        memberUnsubscribe = onSnapshot(
-          doc(db, 'members', session.memberId),
-          snap => {
-            localMembers = snap.exists() ? [snap.data() as Member] : [];
-            triggerChange();
-          },
-          error => reportFirestoreError('Could not keep the member profile current', error)
-        );
-      }
-    }
-
-    if (Boolean(session) !== sessionCollectionsEnabled) {
-      if (session) {
-        sessionCollectionsEnabled = true;
-        const cachedCatalog = getCatalogCache();
-        if (cachedCatalog) {
-          localEvents = [...cachedCatalog.events];
-          localOfficers = [...cachedCatalog.officers];
-          triggerChange();
-        } else {
-          void Promise.all([
-            getDocs(collection(db, 'events')),
-            getDocs(collection(db, 'officers'))
-          ]).then(([events, officers]) => {
-            const catalog = {
-              events: events.docs.map(document => document.data() as EventItem),
-              officers: officers.docs.map(document => document.data() as Officer)
-            };
-            saveCatalogCache(catalog);
-            localEvents = [...catalog.events];
-            localOfficers = [...catalog.officers];
-            triggerChange();
-          }).catch(error => {
-            reportFirestoreError('Could not load event and officer lists', error);
-          });
-        }
-      } else {
-        sessionCollectionsEnabled = false;
-        localEvents = [];
-        localOfficers = [];
-      }
-    }
-
-    const meetingScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
-    if (meetingScope !== meetingPointAwardsScope) {
-      studentMatrixDataPromise = null;
-      meetingPointAwardsUnsubscribe?.();
-      meetingPointAwardsUnsubscribe = null;
-      meetingPointAwardsScope = meetingScope;
+      officerRosterCursor = null;
+      officerRosterHasMore = true;
+      pendingSubmissionCursor = null;
+      pendingSubmissionsHaveMore = true;
+      Object.keys(adminCursors).forEach(key => { adminCursors[key] = null; });
+      Object.keys(adminHasMore).forEach(key => { adminHasMore[key] = true; });
+      localDeletedMembers = [];
+      localAuditLogs = [];
       localMeetingPointAwards = [];
-
-      if (isOfficer) {
-        meetingPointAwardsUnsubscribe = onSnapshot(
-          collection(db, 'meetingPointAwards'),
-          snap => {
-            localMeetingPointAwards = snap.docs.map(d => d.data() as MeetingPointAward);
-            localMeetingPointAwards.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-            triggerChange();
-          },
-          error => reportFirestoreError('Could not keep meeting points current', error)
-        );
-      } else if (session) {
-        meetingPointAwardsUnsubscribe = onSnapshot(
-          query(collection(db, 'meetingPointAwards'), where('memberId', '==', session.memberId)),
-          snap => {
-            localMeetingPointAwards = snap.docs.map(d => d.data() as MeetingPointAward);
-            localMeetingPointAwards.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-            triggerChange();
-          },
-          error => reportFirestoreError('Could not keep this member’s meeting points current', error)
-        );
-      }
-    }
-
-    const nextSubmissionScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
-    if (nextSubmissionScope !== submissionsScope) {
-      submissionsUnsubscribe?.();
-      submissionsUnsubscribe = null;
-      submissionsScope = nextSubmissionScope;
+      localOldTranscriptEntries = [];
       localSubmissions = [];
       officerHistoricalSubmissions = [];
       officerHistoricalSubmissionsPromise = null;
       officerHistoricalSubmissionsCursor = null;
       officerHistoricalSubmissionsHasMore = true;
-
-      if (isOfficer) {
-        submissionsUnsubscribe = onSnapshot(
-          query(collection(db, 'submissions'), where('status', '==', 'Pending')),
-          snap => mergeOfficerPendingSubmissions(snap.docs.map(document => document.data() as Submission)),
-          error => reportFirestoreError('Could not keep the pending approval queue current', error)
-        );
-      } else if (session) {
-        const studentEmail = session.email.trim().toLowerCase();
-        submissionsUnsubscribe = onSnapshot(
-          query(collection(db, 'submissions'), or(
-            where('studentEmail', '==', studentEmail),
-            where('studentId', '==', session.memberId)
-          )),
-          snap => {
-            localSubmissions = snap.docs.map(d => d.data() as Submission);
-            localSubmissions.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-            triggerChange();
-          },
-          error => reportFirestoreError('Could not keep this member’s submissions current', error)
-        );
-      }
     }
 
-    if (isOfficer && !officerCollectionsEnabled) {
-      officerCollectionsEnabled = true;
-      officerCollectionsUnsubscribes = [
-        onSnapshot(
-          collection(db, 'members'),
-          snap => {
-            localMembers = snap.docs.map(d => d.data() as Member);
-            triggerChange();
-          },
-          error => reportFirestoreError('Could not keep the member roster current', error)
-        ),
-        onSnapshot(
-          collection(db, 'deletedMembers'),
-          snap => {
-            localDeletedMembers = snap.docs.map(d => d.data() as DeletedMember);
-            localDeletedMembers.sort((a, b) => new Date(b.deletedAt).getTime() - new Date(a.deletedAt).getTime());
-            triggerChange();
-          },
-          error => reportFirestoreError('Could not load deleted member records', error)
-        ),
-        onSnapshot(
-          collection(db, 'auditLogs'),
-          snap => {
-            localAuditLogs = snap.docs.map(d => d.data() as AuditLog);
-            localAuditLogs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-            triggerChange();
-          },
-          error => reportFirestoreError('Could not load the officer audit log', error)
-        )
-      ];
-    } else if (!isOfficer && officerCollectionsEnabled) {
-      officerCollectionsUnsubscribes.forEach(unsubscribe => unsubscribe());
-      officerCollectionsUnsubscribes = [];
-      officerCollectionsEnabled = false;
-      localMembers = [];
-      localDeletedMembers = [];
-      localAuditLogs = [];
+    const meetingScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
+    if (meetingScope !== meetingPointAwardsScope) {
+      studentMatrixDataPromise = null;
+      meetingPointAwardsScope = meetingScope;
+      localMeetingPointAwards = [];
     }
 
-    if (isOfficer && !manualPointMigrationStarted) {
-      manualPointMigrationStarted = true;
-      void migrateLegacyManualPoints(db).then(result => {
-        if (!result.success) reportFirestoreError('Could not classify legacy manual point entries', result.error);
-        else if (result.migrated > 0 || result.removedEvents > 0) triggerChange();
-      });
+    const nextSubmissionScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
+    if (nextSubmissionScope !== submissionsScope) {
+      submissionsScope = nextSubmissionScope;
+      localSubmissions = [];
     }
 
     triggerChange();
@@ -495,34 +648,8 @@ export class BetaStorage {
   public static setTranscriptEntriesScope(memberId: string | undefined, isOfficer: boolean): void {
     const scope = isOfficer ? 'officer' : memberId ? `member:${memberId}` : null;
     if (scope === transcriptEntriesScope) return;
-
-    transcriptEntriesUnsubscribe?.();
-    transcriptEntriesUnsubscribe = null;
     transcriptEntriesScope = scope;
     localOldTranscriptEntries = [];
-
-    if (scope === 'officer') {
-      transcriptEntriesUnsubscribe = onSnapshot(
-        collection(db, 'oldTranscriptEntries'),
-        snap => {
-          localOldTranscriptEntries = snap.docs.map(d => d.data() as OldTranscriptEntry);
-          localOldTranscriptEntries.sort((a, b) => new Date(b.importedAt).getTime() - new Date(a.importedAt).getTime());
-          triggerChange();
-        },
-        error => reportFirestoreError('Could not load transcript entries', error)
-      );
-    } else if (memberId) {
-      transcriptEntriesUnsubscribe = onSnapshot(
-        query(collection(db, 'oldTranscriptEntries'), where('memberId', '==', memberId)),
-        snap => {
-          localOldTranscriptEntries = snap.docs.map(d => d.data() as OldTranscriptEntry);
-          localOldTranscriptEntries.sort((a, b) => new Date(b.importedAt).getTime() - new Date(a.importedAt).getTime());
-          triggerChange();
-        },
-        error => reportFirestoreError('Could not load this member’s transcript entries', error)
-      );
-    }
-
     triggerChange();
   }
   private static log(action: string, target: string, details: string): void {
@@ -543,6 +670,9 @@ export class BetaStorage {
   public static updateConfig(newConfig: Partial<AppConfig>): AppConfig {
     const updated = { ...localConfig, ...newConfig, pointCap: 40 };
     setDoc(doc(db, 'config', 'main'), updated);
+    localConfig = updated;
+    setSessionCache('config', updated);
+    triggerChange();
     return updated;
   }
 
@@ -616,11 +746,16 @@ export class BetaStorage {
     const normalizedId = studentId.trim();
     let matchingMembers: Member[];
     try {
-      const snap = await getDocs(query(
+      const snap = await trackedGetDocs(query(
         collection(db, 'members'),
         where('studentId', '==', normalizedId),
         limit(2)
-      ));
+      ), {
+        file: 'storage.ts',
+        functionName: 'loginStudent',
+        collection: 'members',
+        maximum: 2
+      });
       matchingMembers = snap.docs.map(d => d.data() as Member);
     } catch (error) {
       console.error('Could not look up the student profile:', error);
@@ -630,16 +765,22 @@ export class BetaStorage {
     const member = matchingMembers[0];
     if (!member) return { success: false, error: 'Student ID not found.' };
     const session: AuthSession = { token: `tok-${Date.now()}`, email: member.email, isOfficer: false, memberId: member.id, name: member.name };
+    localMembers = [member];
     this.saveSession(session);
     return { success: true, member, token: session.token };
   }
 
-  public static loginOfficer(code: string): { success: boolean; error?: string; token?: string } {
+  public static async loginOfficer(code: string): Promise<{ success: boolean; error?: string; token?: string }> {
     const enteredCode = String(code).replace(/\s+/g, '').toLowerCase();
     if (enteredCode === DEFAULT_OFFICER_CODE) {
       const session: AuthSession = { token: `tok-${Date.now()}`, email: 'officer@school.edu', isOfficer: true, name: 'Officer' };
       this.saveSession(session);
       return { success: true, token: session.token };
+    }
+    try {
+      await this.initialize();
+    } catch {
+      return { success: false, error: 'Could not verify officer access. Please retry.' };
     }
     const configuredCode = String(localConfig.officerCode || DEFAULT_OFFICER_CODE).replace(/\s+/g, '').toLowerCase();
     if (enteredCode === configuredCode) {
@@ -668,17 +809,27 @@ export class BetaStorage {
 
     try {
       const [studentMatches, emailMatches] = await Promise.all([
-        getDocs(query(
+        trackedGetDocs(query(
           collection(db, 'members'),
           where('studentId', '==', normalizedStudentId),
           limit(1)
-        )),
+        ), {
+          file: 'storage.ts',
+          functionName: 'registerMember',
+          collection: 'members',
+          maximum: 1
+        }),
         newMember.email
-          ? getDocs(query(
+          ? trackedGetDocs(query(
             collection(db, 'members'),
             where('email', '==', newMember.email),
             limit(1)
-          ))
+          ), {
+            file: 'storage.ts',
+            functionName: 'registerMember',
+            collection: 'members',
+            maximum: 1
+          })
           : Promise.resolve(null)
       ]);
       if (!studentMatches.empty) return { success: false, error: 'An account already exists for this student ID. Please sign in or ask an officer to help.' };
@@ -686,7 +837,12 @@ export class BetaStorage {
 
       const created = await runTransaction(db, async transaction => {
         const memberRef = doc(db, 'members', docId);
-        const existingMember = await transaction.get(memberRef);
+        const existingMember = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'registerMember',
+          collection: 'members',
+          maximum: 1
+        });
         if (existingMember.exists()) return false;
         transaction.set(memberRef, newMember);
         return true;
@@ -705,6 +861,7 @@ export class BetaStorage {
       memberId: newMember.id, 
       name: newMember.name 
     };
+    localMembers = [newMember];
     this.saveSession(session);
     
     return { success: true, member: newMember };
@@ -726,6 +883,19 @@ export class BetaStorage {
         gradeLevel: gradeLevel || member.gradeLevel,
         studentId: studentId?.trim() || member.studentId
       }, { merge: true });
+      localMembers = localMembers.map(existing => existing.id === memberId ? {
+        ...existing,
+        firstName,
+        lastName,
+        name: `${firstName} ${lastName}`.trim(),
+        email: newEmail.toLowerCase(),
+        gradeLevel: gradeLevel || member.gradeLevel,
+        studentId: studentId?.trim() || member.studentId
+      } : existing);
+      clearSessionCache(`student-dashboard-${memberId}`);
+      clearSessionCachePrefix('officer-roster-');
+      clearSessionCachePrefix('student-matrix-page-');
+      triggerChange();
       return { success: true };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) };
@@ -736,13 +906,19 @@ export class BetaStorage {
     const member = this.getMemberById(memberId);
     if (!member) return { success: false, error: 'Member not found.' };
     if (!Number.isFinite(desiredTotal) || desiredTotal < 0) return { success: false, error: 'Enter a valid non-negative point total.' };
-    const memberSubmissions = await getApprovedSubmissionsForMember(member);
-    const earnedPoints = memberSubmissions.reduce((sum, sub) => sum + (sub.points || 0), 0);
+    const earnedPoints = await getApprovedPointsForMember(member);
     const adjustment = Math.round((desiredTotal - earnedPoints) * 10) / 10;
     await setDoc(doc(db, 'members', member.id), {
       totalPoints: Math.round(desiredTotal * 10) / 10,
       manualPointAdjustment: adjustment
     }, { merge: true });
+    localMembers = localMembers.map(existing => existing.id === member.id
+      ? { ...existing, totalPoints: Math.round(desiredTotal * 10) / 10, manualPointAdjustment: adjustment }
+      : existing);
+    clearSessionCachePrefix('officer-roster-');
+    clearSessionCachePrefix('student-matrix-page-');
+    clearSessionCache(`student-dashboard-${member.id}`);
+    triggerChange();
     this.log('Manual points adjustment', member.name, `Total set to ${desiredTotal.toFixed(1)} points; adjustment ${adjustment.toFixed(1)}.`);
     return { success: true };
   }
@@ -751,7 +927,20 @@ export class BetaStorage {
     const uniqueMembers = [...new Set(memberIds)]
       .map(memberId => this.getMemberById(memberId))
       .filter((member): member is Member => !!member);
-    return awardBulkMeetingPoints(db, uniqueMembers, meetingName);
+    const result = await awardBulkMeetingPoints(db, uniqueMembers, meetingName);
+    if (result.success && result.awards?.length) {
+      const awardedIds = new Set(result.awards.map(award => award.memberId));
+      localMembers = localMembers.map(member => awardedIds.has(member.id) ? {
+        ...member,
+        totalPoints: (Number(member.totalPoints) || 0) + 1,
+        manualPointAdjustment: (Number(member.manualPointAdjustment) || 0) + 1
+      } : member);
+      localMeetingPointAwards = [...result.awards, ...localMeetingPointAwards];
+      clearSessionCachePrefix('officer-roster-');
+      uniqueMembers.forEach(member => clearSessionCache(`student-dashboard-${member.id}`));
+      triggerChange();
+    }
+    return result;
   }
 
   public static updateMemberInline(id: string, field: 'firstName' | 'lastName' | 'email' | 'totalPoints' | 'gradeLevel', value: string | number): boolean {
@@ -762,6 +951,11 @@ export class BetaStorage {
       updated.name = `${updated.firstName} ${updated.lastName}`.trim();
     }
     setDoc(doc(db, 'members', id), updated);
+    localMembers = localMembers.map(existing => existing.id === id ? updated : existing);
+    clearSessionCachePrefix('officer-roster-');
+    clearSessionCachePrefix('student-matrix-page-');
+    clearSessionCache(`student-dashboard-${id}`);
+    triggerChange();
     return true;
   }
 
@@ -776,6 +970,16 @@ export class BetaStorage {
       .filter(sub => submissionBelongsToMember(sub, member))
       .forEach(sub => batch.delete(doc(db, 'submissions', sub.id)));
     batch.commit();
+    localMembers = localMembers.filter(existing => existing.id !== id);
+    localDeletedMembers = [archive, ...localDeletedMembers];
+    localSubmissions = localSubmissions.filter(submission => !submissionBelongsToMember(submission, member));
+    clearSessionCache(`student-dashboard-${member.id}`);
+    clearSessionCachePrefix('officer-roster-');
+    clearSessionCachePrefix('student-matrix-page-');
+    clearSessionCachePrefix('officer-deletedMembers-');
+    clearSessionCachePrefix('officer-pending-');
+    clearSessionCachePrefix('officer-history-');
+    triggerChange();
     this.log('Member removed', member.name, 'Profile archived and active submissions removed.');
   }
 
@@ -786,6 +990,13 @@ export class BetaStorage {
     if (this.getMemberById(member.id)) return { success: false, error: 'A current member already uses this record.' };
     setDoc(doc(db, 'members', member.id), member);
     deleteDoc(doc(db, 'deletedMembers', archiveId));
+    localMembers = [...localMembers, member];
+    localDeletedMembers = localDeletedMembers.filter(existing => `${existing.id}-${existing.deletedAt}` !== archiveId);
+    clearSessionCache(`student-dashboard-${member.id}`);
+    clearSessionCachePrefix('officer-roster-');
+    clearSessionCachePrefix('student-matrix-page-');
+    clearSessionCachePrefix('officer-deletedMembers-');
+    triggerChange();
     return { success: true };
   }
 
@@ -798,49 +1009,64 @@ export class BetaStorage {
       .filter(sub => submissionBelongsToMember(sub, archive))
       .forEach(sub => batch.delete(doc(db, 'submissions', sub.id)));
     batch.commit();
+    localDeletedMembers = localDeletedMembers.filter(existing => `${existing.id}-${existing.deletedAt}` !== archiveId);
+    localSubmissions = localSubmissions.filter(submission => !submissionBelongsToMember(submission, archive));
+    clearSessionCache(`student-dashboard-${archive.id}`);
+    clearSessionCachePrefix('officer-deletedMembers-');
+    clearSessionCachePrefix('officer-history-');
+    triggerChange();
     this.log('Member permanently deleted', archive.name, 'Archived profile and remaining submissions removed.');
     return { success: true };
   }
 
-  public static bulkImportMembers(rawText: string): { added: number; updated: number; merged: number } {
-    // Basic bulk import directly to firestore
+  public static async bulkImportMembers(rawText: string): Promise<{ added: number; updated: number; merged: number }> {
     const lines = rawText.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean);
-    let added = 0;
-    
-    // We will do this asynchronously so we don't block, but return early
-    setTimeout(async () => {
-      const batch = writeBatch(db);
-      for (const line of lines) {
-        const parts = line.split(/\t|,(?=\s*\S)|\s{2,}/).map(p => p.trim()).filter(Boolean);
-        if (parts.length === 0) continue;
-        let namePart = parts[0];
-        let emailPart = parts.length > 1 && parts[1].includes('@') ? parts[1].toLowerCase().trim() : '';
-        let firstName = ''; let lastName = '';
-        if (namePart.includes(',')) {
-          const nameSplit = namePart.split(',').map(s => s.trim());
-          lastName = nameSplit[0] || ''; firstName = nameSplit[1] || '';
-        } else {
-          const words = namePart.split(/\s+/);
-          firstName = words[0] || ''; lastName = words.slice(1).join(' ') || '';
-        }
-        const fullName = `${firstName} ${lastName}`.trim();
-        if (!fullName) continue;
-        if (!emailPart) emailPart = `${firstName.toLowerCase()}.${lastName.toLowerCase().replace(/[^a-z0-9]/g, '')}@school.edu`;
-        
-        const existingByEmail = localMembers.find(m => m.email.toLowerCase() === emailPart);
-        if (!existingByEmail) {
-          const newId = `mem-${Date.now()}-${Math.random().toString(36).substring(2,6)}`;
-          batch.set(doc(db, 'members', newId), {
-            id: newId, firstName, lastName, name: fullName, email: emailPart,
-            totalPoints: 0, gradeLevel: 11, studentId: String(100000000 + Math.floor(Math.random() * 900000000)),
-            hasPassword: false, createdAt: new Date().toISOString()
-          });
-          added++;
-        }
+    const batch = writeBatch(db);
+    const importedMembers: Member[] = [];
+    const knownEmails = new Set(localMembers.map(member => member.email.toLowerCase()));
+    for (const line of lines) {
+      const parts = line.split(/\t|,(?=\s*\S)|\s{2,}/).map(part => part.trim()).filter(Boolean);
+      if (parts.length === 0) continue;
+      const namePart = parts[0];
+      let emailPart = parts.length > 1 && parts[1].includes('@') ? parts[1].toLowerCase().trim() : '';
+      let firstName = '';
+      let lastName = '';
+      if (namePart.includes(',')) {
+        const nameSplit = namePart.split(',').map(part => part.trim());
+        lastName = nameSplit[0] || '';
+        firstName = nameSplit[1] || '';
+      } else {
+        const words = namePart.split(/\s+/);
+        firstName = words[0] || '';
+        lastName = words.slice(1).join(' ') || '';
       }
-      await batch.commit();
-    }, 0);
-    return { added: lines.length, updated: 0, merged: 0 }; // Fake return for instant UI
+      const fullName = `${firstName} ${lastName}`.trim();
+      if (!fullName) continue;
+      if (!emailPart) emailPart = `${firstName.toLowerCase()}.${lastName.toLowerCase().replace(/[^a-z0-9]/g, '')}@school.edu`;
+      if (knownEmails.has(emailPart)) continue;
+      knownEmails.add(emailPart);
+      const newId = `mem-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+      const member: Member = {
+        id: newId,
+        firstName,
+        lastName,
+        name: fullName,
+        email: emailPart,
+        totalPoints: 0,
+        gradeLevel: 11,
+        studentId: String(100000000 + Math.floor(Math.random() * 900000000)),
+        hasPassword: false,
+        createdAt: new Date().toISOString()
+      };
+      batch.set(doc(db, 'members', newId), member);
+      importedMembers.push(member);
+    }
+    if (importedMembers.length) await batch.commit();
+    localMembers = [...localMembers, ...importedMembers];
+    clearSessionCachePrefix('officer-roster-');
+    clearSessionCachePrefix('student-matrix-page-');
+    triggerChange();
+    return { added: importedMembers.length, updated: 0, merged: 0 };
   }
 
   // ---- SUBMISSIONS & POINTS ----
@@ -967,10 +1193,15 @@ export class BetaStorage {
     if (!member) return 0;
     
     try {
-      const studentSubs = await getApprovedSubmissionsForMember(member);
-      const total = studentSubs.reduce((sum, s) => sum + (s.points || 0), 0) + (Number(member.manualPointAdjustment) || 0);
+      const earnedPoints = await getApprovedPointsForMember(member);
+      const total = earnedPoints + (Number(member.manualPointAdjustment) || 0);
       const rounded = Math.round(total * 10) / 10;
       await setDoc(doc(db, 'members', member.id), { totalPoints: rounded }, { merge: true });
+      localMembers = localMembers.map(existing => existing.id === member.id ? { ...existing, totalPoints: rounded } : existing);
+      clearSessionCachePrefix('officer-roster-');
+      clearSessionCachePrefix('student-matrix-page-');
+      clearSessionCache(`student-dashboard-${member.id}`);
+      triggerChange();
       return rounded;
     } catch (error) {
       console.error(`Could not recalculate points for ${member.id}:`, error);

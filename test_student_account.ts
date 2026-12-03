@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
-import { connectFirestoreEmulator, deleteDoc, doc, getDoc, setDoc, terminate } from 'firebase/firestore';
+import React from 'react';
+import { renderToString } from 'react-dom/server';
+import { collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, limit, query, setDoc, terminate } from 'firebase/firestore';
 import { db } from './src/firebase.ts';
+import App from './src/App.tsx';
 import { BetaStorage } from './src/services/storage.ts';
+import { clearSessionCachePrefix, getSessionCache, getSessionReadBudget, resetSessionReadBudget, resetSessionReadBudgetForTests, setFirestoreReadTraceForTests, setSessionCache, trackedGetDocs } from './src/services/firestoreReadBudget.ts';
 
 const emulatorAddress = process.env.FIRESTORE_EMULATOR_HOST;
 if (!emulatorAddress) throw new Error('Run this test through the Firestore emulator; refusing to use a non-emulator database.');
@@ -12,12 +16,26 @@ if (separatorIndex <= 0) throw new Error(`Invalid Firestore emulator address: ${
 connectFirestoreEmulator(db, emulatorAddress.slice(0, separatorIndex), Number(emulatorAddress.slice(separatorIndex + 1)));
 
 const localValues = new Map<string, string>();
+const sessionValues = new Map<string, string>();
 Object.defineProperty(globalThis, 'localStorage', {
   configurable: true,
   value: {
     getItem: (key: string) => localValues.get(key) ?? null,
     setItem: (key: string, value: string) => localValues.set(key, value),
-    removeItem: (key: string) => localValues.delete(key)
+    removeItem: (key: string) => localValues.delete(key),
+    get length() { return localValues.size; },
+    key: (index: number) => [...localValues.keys()][index] ?? null
+  }
+});
+Object.defineProperty(globalThis, 'sessionStorage', {
+  configurable: true,
+  value: {
+    getItem: (key: string) => sessionValues.get(key) ?? null,
+    setItem: (key: string, value: string) => sessionValues.set(key, value),
+    removeItem: (key: string) => sessionValues.delete(key),
+    clear: () => sessionValues.clear(),
+    get length() { return sessionValues.size; },
+    key: (index: number) => [...sessionValues.keys()][index] ?? null
   }
 });
 
@@ -25,14 +43,29 @@ const studentId = `8${Date.now().toString().slice(-9)}`;
 const accountRef = doc(db, 'members', studentId);
 const legacyDuplicateRef = doc(db, 'members', `${studentId}-legacy`);
 const ownSubmissionRef = doc(db, 'submissions', `scope-own-${studentId}`);
+const ownApprovedSubmissionRef = doc(db, 'submissions', `scope-approved-own-${studentId}`);
 const otherSubmissionRef = doc(db, 'submissions', `scope-other-${studentId}`);
 const createdSubmissionIds: string[] = [];
 const matrixMemberRefs = Array.from({ length: 28 }, (_, index) =>
   doc(db, 'members', `matrix-${studentId}-${index}`)
 );
+const officerRosterRefs = Array.from({ length: 25 }, (_, index) =>
+  doc(db, 'members', `officer-roster-${studentId}-${index}`)
+);
+const pendingSubmissionRefs = Array.from({ length: 30 }, (_, index) =>
+  doc(db, 'submissions', `pending-${studentId}-${String(index).padStart(2, '0')}`)
+);
 
 async function run(): Promise<void> {
   try {
+    setFirestoreReadTraceForTests(true);
+    resetSessionReadBudgetForTests();
+    BetaStorage.setSessionDataScope(null);
+    renderToString(React.createElement(React.StrictMode, null, React.createElement(App)));
+    assert.equal(getSessionReadBudget().used, 0, 'rendering the site before login must perform zero Firestore reads');
+    await BetaStorage.loginStudent('123');
+    assert.equal(getSessionReadBudget().used, 0, 'invalid credentials must not issue a Firestore query');
+
     const registrationResults = await Promise.all([
       BetaStorage.registerMember('Test', 'Student', studentId, `test-${studentId}@example.invalid`),
       BetaStorage.registerMember('Second', 'Attempt', studentId, `other-${studentId}@example.invalid`)
@@ -59,6 +92,7 @@ async function run(): Promise<void> {
 
     const registeredAccount = (await getDoc(accountRef)).data();
     assert.equal(registeredAccount?.name, expectedOriginalName, 'a failed duplicate registration must preserve the winning profile');
+    await deleteDoc(legacyDuplicateRef);
 
     await Promise.all([
       setDoc(ownSubmissionRef, {
@@ -80,59 +114,142 @@ async function run(): Promise<void> {
         points: 3
       })
     ]);
-    BetaStorage.setSessionDataScope({
-      token: 'test-token',
-      email: registeredAccount?.email || '',
+    sessionValues.clear();
+    resetSessionReadBudgetForTests();
+    const dashboardLogin = await BetaStorage.loginStudent(studentId);
+    assert.equal(dashboardLogin.success, true);
+    assert.equal(getSessionReadBudget().used, 1, 'student ID sign-in should read only its matching member document');
+    const dashboardSession = {
+      token: dashboardLogin.token || 'test-token',
+      email: dashboardLogin.member?.email || '',
       isOfficer: false,
-      memberId: studentId
-    });
-
-    const deadline = Date.now() + 5000;
-    while (!BetaStorage.getSubmissions().some(submission => submission.id === ownSubmissionRef.id) && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
+      memberId: studentId,
+      name: dashboardLogin.member?.name || ''
+    };
+    BetaStorage.setSessionDataScope(dashboardSession);
+    await BetaStorage.loadSessionData(dashboardSession);
     assert.deepEqual(
       BetaStorage.getMembers().map(profile => profile.id),
       [studentId],
-      'a student session must subscribe only to its own profile'
+      'a student dashboard must load only the student profile'
     );
     assert.deepEqual(
       BetaStorage.getSubmissions().map(submission => submission.id),
       [ownSubmissionRef.id],
-      'a student submission listener must return only that student’s records'
+      'a student dashboard query must return only that student’s submissions'
     );
+    const dashboardReads = getSessionReadBudget().used;
+    assert.equal(dashboardReads, 6, 'login plus initial profile, submission, award, transcript, and config fetches should cost six emulator read units');
+    await BetaStorage.loadSessionData(dashboardSession);
+    assert.equal(getSessionReadBudget().used, dashboardReads, 'a dashboard reload within the TTL must use the session cache');
+    await BetaStorage.loadSessionData(dashboardSession, true);
+    assert.equal(getSessionReadBudget().used, 10, 'a forced dashboard refresh should add only four bounded read units');
 
+    await setDoc(ownApprovedSubmissionRef, {
+      id: ownApprovedSubmissionRef.id,
+      studentId,
+      studentEmail: registeredAccount?.email,
+      timestamp: new Date().toISOString(),
+      category: 'Approved Points Test',
+      status: 'Approved',
+      points: 2
+    });
+    const adjustedPoints = await BetaStorage.setMemberTotalPoints(studentId, 5);
+    assert.equal(adjustedPoints.success, true, 'approved-point aggregation should update a member total');
+    assert.equal(getSessionReadBudget().used, 11, 'the aggregate query should be tracked as one estimated read');
+
+    await Promise.all([
+      ...pendingSubmissionRefs.map((reference, index) => setDoc(reference, {
+        id: reference.id,
+        studentId: `${studentId}-pending-${index}`,
+        studentEmail: `pending-${index}@example.invalid`,
+        timestamp: new Date(Date.now() - index * 1000).toISOString(),
+        category: 'Queue Test',
+        status: 'Pending',
+        points: 1
+      })),
+      ...matrixMemberRefs.map((reference, index) => setDoc(reference, {
+        id: reference.id,
+        firstName: 'Matrix',
+        lastName: `Student ${index}`,
+        name: `Matrix Student ${index}`,
+        email: `matrix-${studentId}-${index}@example.invalid`,
+        studentId: `${studentId.slice(0, 7)}${String(index).padStart(2, '0')}`,
+        totalPoints: index
+      })),
+      ...officerRosterRefs.map((reference, index) => setDoc(reference, {
+        id: reference.id,
+        firstName: 'Officer',
+        lastName: `Roster ${index}`,
+        name: `Officer Roster ${index}`,
+        email: `officer-roster-${studentId}-${index}@example.invalid`,
+        studentId: `${studentId.slice(0, 7)}${String(index + 30).padStart(2, '0')}`,
+        totalPoints: index
+      }))
+    ]);
+
+    sessionValues.clear();
+    resetSessionReadBudgetForTests();
     BetaStorage.setSessionDataScope({
       token: 'officer-test-token',
       email: 'officer@example.invalid',
       isOfficer: true
     });
-    const officerDeadline = Date.now() + 5000;
-    while (!BetaStorage.getSubmissions().some(submission => submission.id === ownSubmissionRef.id) && Date.now() < officerDeadline) {
-      await new Promise(resolve => setTimeout(resolve, 25));
+    await BetaStorage.loadSessionData({ token: 'officer-test-token', email: 'officer@example.invalid', isOfficer: true });
+    assert.equal(getSessionReadBudget().limit, 150, 'officer sessions should receive the 150-read ceiling');
+    const pendingPage = await BetaStorage.loadOfficerPendingSubmissions();
+    assert.equal(pendingPage.loaded, 25, 'officer pending queue should be capped at 25 records');
+    const firstRosterPage = await BetaStorage.loadOfficerRosterPage();
+    assert.equal(firstRosterPage.members.length, 25, 'the first officer roster page should load 25 records');
+    assert.equal(firstRosterPage.hasMore, true);
+    const secondRosterPage = await BetaStorage.loadOfficerRosterPage();
+    assert.equal(secondRosterPage.members.length, 25, 'officers should be able to load a full second roster page');
+    assert.equal(secondRosterPage.hasMore, true);
+    assert.equal(getSessionReadBudget().used, 76, 'officer config, approvals, and two full roster pages should fit below 150 reads');
+
+    setFirestoreReadTraceForTests(false);
+    const emptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));
+    for (let index = 0; index < 74; index++) {
+      await trackedGetDocs(emptyReadQuery, {
+        file: 'test_student_account.ts',
+        functionName: 'officerBudgetCeilingTest',
+        collection: 'read-budget-empty-test',
+        maximum: 1
+      });
     }
-    assert.deepEqual(
-      BetaStorage.getSubmissions().map(submission => submission.id),
-      [ownSubmissionRef.id],
-      'the initial officer listener must contain only pending submissions'
+    assert.equal(getSessionReadBudget().used, 150, 'the officer read ceiling should stop at exactly 150 estimates');
+    await assert.rejects(
+      trackedGetDocs(emptyReadQuery, {
+        file: 'test_student_account.ts',
+        functionName: 'officerBudgetCeilingTest',
+        collection: 'read-budget-empty-test',
+        maximum: 1
+      }),
+      /read budget reached \(150\/150\)/,
+      'further officer reads must be blocked after the 150-read ceiling'
     );
+    resetSessionReadBudget();
+    assert.equal(getSessionReadBudget().used, 0, 'an explicit budget reset should allow an officer to continue');
+    assert.equal(getSessionReadBudget().limit, 150, 'resetting an officer budget must preserve the officer limit');
+    await Promise.all(officerRosterRefs.map(reference => deleteDoc(reference)));
+
+    sessionValues.clear();
+    resetSessionReadBudgetForTests();
+    BetaStorage.setSessionDataScope({
+      token: 'officer-history-test-token',
+      email: 'officer@example.invalid',
+      isOfficer: true
+    });
     await BetaStorage.loadOfficerHistoricalSubmissions();
     assert.ok(
       BetaStorage.getSubmissions().some(submission => submission.id === otherSubmissionRef.id),
-      'approved submissions should load through the separate historical page'
+      'approved submissions should load only after the history page is requested'
     );
 
-    await Promise.all(matrixMemberRefs.map((reference, index) => setDoc(reference, {
-      id: reference.id,
-      firstName: 'Matrix',
-      lastName: `Student ${index}`,
-      name: `Matrix Student ${index}`,
-      email: `matrix-${studentId}-${index}@example.invalid`,
-      studentId: `${studentId.slice(0, 7)}${String(index).padStart(2, '0')}`,
-      totalPoints: index
-    })));
+    sessionValues.clear();
+    resetSessionReadBudgetForTests();
     BetaStorage.setSessionDataScope({
-      token: 'test-token',
+      token: 'student-matrix-test-token',
       email: registeredAccount?.email || '',
       isOfficer: false,
       memberId: studentId
@@ -141,8 +258,30 @@ async function run(): Promise<void> {
     assert.equal(firstMatrixPage.members.length, 25, 'student matrix must load at most 25 directory records per page');
     assert.equal(firstMatrixPage.hasMore, true);
     const secondMatrixPage = await BetaStorage.loadStudentMatrixData();
-    assert.equal(secondMatrixPage.members.length, 5);
+    assert.equal(secondMatrixPage.members.length, 4);
     assert.equal(secondMatrixPage.hasMore, false);
+    assert.equal(getSessionReadBudget().limit, 40, 'regular student sessions must retain the 40-read ceiling');
+    resetSessionReadBudget();
+    const studentEmptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));
+    for (let index = 0; index < 40; index++) {
+      await trackedGetDocs(studentEmptyReadQuery, {
+        file: 'test_student_account.ts',
+        functionName: 'studentBudgetCeilingTest',
+        collection: 'read-budget-empty-test',
+        maximum: 1
+      });
+    }
+    assert.equal(getSessionReadBudget().used, 40, 'student read estimates should stop at 40');
+    await assert.rejects(
+      trackedGetDocs(studentEmptyReadQuery, {
+        file: 'test_student_account.ts',
+        functionName: 'studentBudgetCeilingTest',
+        collection: 'read-budget-empty-test',
+        maximum: 1
+      }),
+      /read budget reached \(40\/40\)/,
+      'student reads must be blocked above the 40-read ceiling'
+    );
 
     const savedSubmission = await BetaStorage.addSubmission(
       expectedOriginalName,
@@ -158,6 +297,14 @@ async function run(): Promise<void> {
     assert.equal(savedSubmission.success, true);
     assert.ok(savedSubmission.submission);
     createdSubmissionIds.push(savedSubmission.submission.id);
+    assert.equal(
+      getSessionCache(`student-dashboard-${studentId}`),
+      null,
+      'saving a submission should invalidate the cached student dashboard'
+    );
+    setSessionCache('officer-pending-test', { rows: [] });
+    clearSessionCachePrefix('officer-pending-');
+    assert.equal(getSessionCache('officer-pending-test'), null, 'prefix invalidation should clear cached approval pages');
     assert.equal(
       (await getDoc(doc(db, 'submissions', savedSubmission.submission.id))).exists(),
       true,
@@ -183,15 +330,19 @@ async function run(): Promise<void> {
 
     BetaStorage.setSessionDataScope(null);
     assert.deepEqual(BetaStorage.getSubmissions(), [], 'logging out clears student-scoped submission data');
-    console.log('Student account emulator test passed: scoped profile and submission listeners, on-demand matrix loading, and confirmed submission/message writes.');
+    console.log('Student account emulator test passed: zero pre-login reads, scoped dashboards, TTL cache, 25-record pages, 40-read student and 150-read officer budgets, explicit officer budget reset, and confirmed writes.');
   } finally {
     BetaStorage.setSessionDataScope(null);
+    setFirestoreReadTraceForTests(false);
     await Promise.all([
       accountRef,
       legacyDuplicateRef,
       ownSubmissionRef,
+      ownApprovedSubmissionRef,
       otherSubmissionRef,
       ...matrixMemberRefs,
+      ...officerRosterRefs,
+      ...pendingSubmissionRefs,
       ...createdSubmissionIds.map(id => doc(db, 'submissions', id))
     ].map(reference => deleteDoc(reference).catch(() => undefined)));
     await terminate(db);

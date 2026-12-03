@@ -1,0 +1,310 @@
+import {
+  getDoc,
+  getDocs,
+  getAggregateFromServer,
+  type DocumentReference,
+  type DocumentSnapshot,
+  type AggregateSpec,
+  type Query,
+  type QuerySnapshot,
+  type AggregateQuerySnapshot,
+  type Transaction
+} from 'firebase/firestore';
+
+const STUDENT_SESSION_READ_LIMIT = 40;
+const OFFICER_SESSION_READ_LIMIT = 150;
+const SESSION_STATE_KEY = 'betaclub_firestore_read_budget_v1';
+const CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface ReadBudgetState {
+  sessionId: string;
+  reads: number;
+  reserved: number;
+  isOfficer: boolean;
+}
+
+interface ReadTrace {
+  file: string;
+  functionName: string;
+  collection: string;
+  maximum: number;
+}
+
+interface CachedValue<T> {
+  savedAt: number;
+  value: T;
+}
+
+let budget: ReadBudgetState = {
+  sessionId: '',
+  reads: 0,
+  reserved: 0,
+  isOfficer: false
+};
+let forceTrace = false;
+const memoryCache = new Map<string, CachedValue<unknown>>();
+
+function readStoredBudget(): ReadBudgetState {
+  if (typeof sessionStorage === 'undefined') return budget;
+  try {
+    const stored = sessionStorage.getItem(SESSION_STATE_KEY);
+    if (!stored) return budget;
+    const parsed = JSON.parse(stored) as Partial<ReadBudgetState>;
+    if (
+      typeof parsed.sessionId === 'string'
+      && Number.isFinite(parsed.reads)
+      && Number.isFinite(parsed.reserved)
+    ) {
+      return {
+        sessionId: parsed.sessionId,
+        reads: Number(parsed.reads),
+        reserved: Number(parsed.reserved),
+        isOfficer: parsed.isOfficer === true
+      };
+    }
+  } catch (error) {
+    console.warn('Could not restore the Firestore read budget:', error);
+  }
+  return budget;
+}
+
+function saveBudget(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(SESSION_STATE_KEY, JSON.stringify(budget));
+  } catch (error) {
+    console.warn('Could not persist the Firestore read budget:', error);
+  }
+}
+
+function ensureBudget(): void {
+  const saved = readStoredBudget();
+  if (saved.sessionId !== budget.sessionId || saved.reads > budget.reads) {
+    budget = { ...saved, isOfficer: budget.isOfficer || saved.isOfficer };
+  }
+}
+
+function currentReadLimit(): number {
+  return budget.isOfficer ? OFFICER_SESSION_READ_LIMIT : STUDENT_SESSION_READ_LIMIT;
+}
+
+function traceRead(trace: ReadTrace, returned: number, cache: 'app' | 'firestore-cache' | 'server-response', chargedEstimate = Math.max(1, returned)): void {
+  const env = (import.meta as ImportMeta & { env?: { DEV?: boolean; MODE?: string } }).env;
+  if (forceTrace || env?.DEV || env?.MODE === 'test') {
+    console.info('[firestore-read]', JSON.stringify({
+      file: trace.file,
+      function: trace.functionName,
+      collection: trace.collection,
+      requestedMaximum: trace.maximum,
+      documentsReturned: returned,
+      chargedReadEstimate: chargedEstimate,
+      cache,
+      sessionReads: budget.reads,
+      sessionLimit: currentReadLimit()
+    }));
+  }
+}
+
+function reserve(trace: ReadTrace): void {
+  ensureBudget();
+  const limit = currentReadLimit();
+  if (
+    !Number.isInteger(trace.maximum)
+    || trace.maximum < 1
+    || budget.reads + budget.reserved + trace.maximum > limit
+  ) {
+    throw new Error(
+      `Firestore read budget reached (${budget.reads + budget.reserved}/${limit}).`
+    );
+  }
+  budget.reserved += trace.maximum;
+  saveBudget();
+}
+
+function settle(trace: ReadTrace, returned: number, cache: 'firestore-cache' | 'server-response' = 'server-response'): void {
+  budget.reserved = Math.max(0, budget.reserved - trace.maximum);
+  const chargedEstimate = Math.max(1, returned);
+  budget.reads += chargedEstimate;
+  saveBudget();
+  traceRead(trace, returned, cache, chargedEstimate);
+}
+
+function release(trace: ReadTrace): void {
+  budget.reserved = Math.max(0, budget.reserved - trace.maximum);
+  saveBudget();
+}
+
+export async function trackedGetDocs<T = unknown>(
+  ref: Query<T>,
+  trace: ReadTrace
+): Promise<QuerySnapshot<T>> {
+  reserve(trace);
+  try {
+    const snapshot = await getDocs(ref);
+    settle(trace, snapshot.size, snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response');
+    return snapshot;
+  } catch (error) {
+    release(trace);
+    throw error;
+  }
+}
+
+export async function trackedGetDoc<T = unknown>(
+  ref: DocumentReference<T>,
+  trace: ReadTrace
+): Promise<DocumentSnapshot<T>> {
+  reserve(trace);
+  try {
+    const snapshot = await getDoc(ref);
+    settle(trace, 1, snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response');
+    return snapshot;
+  } catch (error) {
+    release(trace);
+    throw error;
+  }
+}
+
+export async function trackedTransactionGet<T = unknown>(
+  transaction: Transaction,
+  ref: DocumentReference<T>,
+  trace: ReadTrace
+): Promise<DocumentSnapshot<T>> {
+  reserve(trace);
+  try {
+    const snapshot = await transaction.get(ref);
+    settle(trace, 1, snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response');
+    return snapshot;
+  } catch (error) {
+    release(trace);
+    throw error;
+  }
+}
+
+export async function trackedGetAggregate<T = unknown, Spec extends AggregateSpec = AggregateSpec>(
+  ref: Query<T>,
+  aggregateSpec: Spec,
+  trace: ReadTrace
+): Promise<AggregateQuerySnapshot<Spec>> {
+  reserve({ ...trace, maximum: 1 });
+  try {
+    const snapshot = await getAggregateFromServer(ref, aggregateSpec);
+    settle({ ...trace, maximum: 1 }, 1);
+    return snapshot;
+  } catch (error) {
+    release({ ...trace, maximum: 1 });
+    throw error;
+  }
+}
+
+export function getSessionReadBudget(): { used: number; remaining: number; limit: number } {
+  ensureBudget();
+  const limit = currentReadLimit();
+  return {
+    used: budget.reads + budget.reserved,
+    remaining: Math.max(0, limit - budget.reads - budget.reserved),
+    limit
+  };
+}
+
+export function setSessionReadBudgetRole(isOfficer: boolean): void {
+  ensureBudget();
+  budget.isOfficer = isOfficer;
+  saveBudget();
+}
+
+export function resetSessionReadBudget(): void {
+  ensureBudget();
+  budget.reads = 0;
+  budget.reserved = 0;
+  saveBudget();
+}
+
+export function getSessionCache<T>(key: string): T | null {
+  const cacheKey = `betaclub_cache_v1_${key}`;
+  const inMemory = memoryCache.get(cacheKey) as CachedValue<T> | undefined;
+  if (inMemory && Date.now() - inMemory.savedAt < CACHE_TTL_MS) {
+    traceRead({
+      file: 'firestoreReadBudget.ts',
+      functionName: 'getSessionCache',
+      collection: key,
+      maximum: 0
+    }, 0, 'app', 0);
+    return inMemory.value;
+  }
+  memoryCache.delete(cacheKey);
+  if (typeof sessionStorage === 'undefined') return null;
+  try {
+    const stored = sessionStorage.getItem(cacheKey);
+    if (!stored) return null;
+    const cached = JSON.parse(stored) as CachedValue<T>;
+    if (
+      !Number.isFinite(cached.savedAt)
+      || Date.now() - cached.savedAt >= CACHE_TTL_MS
+    ) {
+      sessionStorage.removeItem(cacheKey);
+      return null;
+    }
+    memoryCache.set(cacheKey, cached);
+    traceRead({
+      file: 'firestoreReadBudget.ts',
+      functionName: 'getSessionCache',
+      collection: key,
+      maximum: 0
+    }, 0, 'app', 0);
+    return cached.value;
+  } catch (error) {
+    console.warn(`Could not read cached data for ${key}:`, error);
+    return null;
+  }
+}
+
+export function setSessionCache<T>(key: string, value: T): void {
+  const cacheKey = `betaclub_cache_v1_${key}`;
+  const cached: CachedValue<T> = { savedAt: Date.now(), value };
+  memoryCache.set(cacheKey, cached);
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(cacheKey, JSON.stringify(cached));
+  } catch (error) {
+    console.warn(`Could not cache data for ${key}:`, error);
+  }
+}
+
+export function clearSessionCache(key: string): void {
+  const cacheKey = `betaclub_cache_v1_${key}`;
+  memoryCache.delete(cacheKey);
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(cacheKey);
+  } catch (error) {
+    console.warn(`Could not clear cached data for ${key}:`, error);
+  }
+}
+
+export function clearSessionCachePrefix(prefix: string): void {
+  const cachePrefix = `betaclub_cache_v1_${prefix}`;
+  for (const key of memoryCache.keys()) {
+    if (key.startsWith(cachePrefix)) memoryCache.delete(key);
+  }
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const keysToRemove: string[] = [];
+    for (let index = 0; index < sessionStorage.length; index++) {
+      const key = sessionStorage.key(index);
+      if (key?.startsWith(cachePrefix)) keysToRemove.push(key);
+    }
+    keysToRemove.forEach(key => sessionStorage.removeItem(key));
+  } catch (error) {
+    console.warn(`Could not clear cached data for ${prefix}:`, error);
+  }
+}
+
+export function resetSessionReadBudgetForTests(): void {
+  budget = { sessionId: 'test', reads: 0, reserved: 0, isOfficer: false };
+  memoryCache.clear();
+  if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(SESSION_STATE_KEY);
+}
+
+export function setFirestoreReadTraceForTests(enabled: boolean): void {
+  forceTrace = enabled;
+}

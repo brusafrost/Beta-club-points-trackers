@@ -1,11 +1,12 @@
-import { collection, doc, getDoc, getDocs, writeBatch, type Firestore } from 'firebase/firestore';
+import { collection, doc, documentId, getDocs, limit, orderBy, query, startAfter, where, writeBatch, type Firestore } from 'firebase/firestore';
 import type { EventItem, Submission } from '../types';
+import { getSessionReadBudget, trackedGetDoc, trackedGetDocs } from './firestoreReadBudget';
 
 const LEGACY_MANUAL_EVENT_DESCRIPTIONS = new Set([
   'Officer-entered point event',
   'Meeting point awards'
 ]);
-const MAX_BATCH_WRITES = 450;
+const MAX_MIGRATION_PAGE = 19;
 
 export async function migrateLegacyManualPoints(
   database: Firestore,
@@ -13,20 +14,63 @@ export async function migrateLegacyManualPoints(
 ): Promise<{ success: boolean; migrated: number; removedEvents: number; error?: string }> {
   const markerRef = doc(database, 'appMigrations', migrationId);
   try {
-    if ((await getDoc(markerRef)).exists()) {
+    const markerSnapshot = await trackedGetDoc(markerRef, {
+      file: 'manualPointMigration.ts',
+      functionName: 'migrateLegacyManualPoints',
+      collection: 'appMigrations',
+      maximum: 1
+    });
+    const marker = markerSnapshot.data();
+    if (marker?.completedAt) {
       return { success: true, migrated: 0, removedEvents: 0 };
     }
 
-    const [submissionSnapshot, eventSnapshot] = await Promise.all([
-      getDocs(collection(database, 'submissions')),
-      getDocs(collection(database, 'events'))
-    ]);
-    const legacyEvents = eventSnapshot.docs
-      .map(document => ({ id: document.id, event: document.data() as EventItem }))
-      .filter(({ event }) => LEGACY_MANUAL_EVENT_DESCRIPTIONS.has(event.description));
-    const legacyEventTypes = new Map(
-      legacyEvents.map(({ event }) => [event.name.trim().toLowerCase(), event.type])
+    const savedLegacyEventTypes = marker?.legacyEventTypes;
+    const hasSavedEventTypes = !!savedLegacyEventTypes
+      && typeof savedLegacyEventTypes === 'object'
+      && !Array.isArray(savedLegacyEventTypes);
+    let legacyEventTypes = new Map<string, EventItem['type']>(
+      hasSavedEventTypes
+        ? Object.entries(savedLegacyEventTypes) as Array<[string, EventItem['type']]>
+        : []
     );
+    let legacyEvents: Array<{ id: string; event: EventItem }> = [];
+    if (!hasSavedEventTypes) {
+      const eventLimit = Math.min(MAX_MIGRATION_PAGE, Math.floor((getSessionReadBudget().remaining - 1) / 2));
+      if (eventLimit < 1) return { success: false, migrated: 0, removedEvents: 0, error: 'The per-tab read budget is too low to continue the manual migration.' };
+      const eventSnapshot = await trackedGetDocs(query(
+        collection(database, 'events'),
+        where('description', 'in', [...LEGACY_MANUAL_EVENT_DESCRIPTIONS]),
+        limit(eventLimit)
+      ), {
+        file: 'manualPointMigration.ts',
+        functionName: 'migrateLegacyManualPoints',
+        collection: 'events',
+        maximum: eventLimit
+      });
+      if (eventSnapshot.size === eventLimit) {
+        return { success: false, migrated: 0, removedEvents: 0, error: 'Too many legacy event categories to migrate in one bounded operation.' };
+      }
+      legacyEvents = eventSnapshot.docs.map(document => ({ id: document.id, event: document.data() as EventItem }));
+      legacyEventTypes = new Map(legacyEvents.map(({ event }) => [event.name.trim().toLowerCase(), event.type]));
+    }
+
+    const submissionLimit = Math.min(MAX_MIGRATION_PAGE, getSessionReadBudget().remaining);
+    if (submissionLimit < 1) return { success: false, migrated: 0, removedEvents: 0, error: 'The per-tab read budget is exhausted. Continue this migration in a new tab session.' };
+    let submissionsQuery = query(
+      collection(database, 'submissions'),
+      orderBy(documentId()),
+      limit(submissionLimit)
+    );
+    if (typeof marker?.lastSubmissionId === 'string') {
+      submissionsQuery = query(submissionsQuery, startAfter(marker.lastSubmissionId));
+    }
+    const submissionSnapshot = await trackedGetDocs(submissionsQuery, {
+      file: 'manualPointMigration.ts',
+      functionName: 'migrateLegacyManualPoints',
+      collection: 'submissions',
+      maximum: submissionLimit
+    });
     const manualSubmissions: Array<{ id: string; submission: Submission }> = [];
     const submissionsToClassify: Array<{ id: string; type: EventItem['type'] }> = [];
 
@@ -43,30 +87,26 @@ export async function migrateLegacyManualPoints(
       }
     });
 
-    const writes: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+    const batch = writeBatch(database);
     manualSubmissions.forEach(({ id }) => {
-      writes.push(batch => batch.update(doc(database, 'submissions', id), { activityType: 'BETA' }));
+      batch.update(doc(database, 'submissions', id), { activityType: 'BETA' });
     });
     submissionsToClassify.forEach(({ id, type }) => {
-      writes.push(batch => batch.update(doc(database, 'submissions', id), { activityType: type }));
+      batch.update(doc(database, 'submissions', id), { activityType: type });
     });
-    legacyEvents.forEach(({ id }) => {
-      writes.push(batch => batch.delete(doc(database, 'events', id)));
-    });
+    legacyEvents.forEach(({ id }) => batch.delete(doc(database, 'events', id)));
+    await batch.commit();
 
-    for (let offset = 0; offset < writes.length; offset += MAX_BATCH_WRITES) {
-      const batch = writeBatch(database);
-      writes.slice(offset, offset + MAX_BATCH_WRITES).forEach(write => write(batch));
-      await batch.commit();
-    }
-
+    const hasMoreSubmissions = submissionSnapshot.size === submissionLimit;
+    const lastSubmissionId = submissionSnapshot.docs.at(-1)?.id || marker?.lastSubmissionId || null;
     const markerBatch = writeBatch(database);
     markerBatch.set(markerRef, {
       id: migrationId,
-      completedAt: new Date().toISOString(),
-      migratedManualEntries: manualSubmissions.length,
-      removedLegacyEvents: legacyEvents.length
-    });
+      ...(hasMoreSubmissions ? { lastSubmissionId } : { completedAt: new Date().toISOString() }),
+      legacyEventTypes: Object.fromEntries(legacyEventTypes),
+      migratedManualEntries: Number(marker?.migratedManualEntries || 0) + manualSubmissions.length,
+      removedLegacyEvents: Number(marker?.removedLegacyEvents || 0) + legacyEvents.length
+    }, { merge: true });
     await markerBatch.commit();
 
     return {

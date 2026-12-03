@@ -196,7 +196,10 @@ async function run(): Promise<void> {
     );
 
     const awardResult = await awardBulkMeetingPoints(database, [firstMember, firstMember], meetingName);
-    assert.deepEqual(awardResult, { success: true, awarded: 1, skipped: 0 });
+    assert.equal(awardResult.success, true);
+    assert.equal(awardResult.awarded, 1);
+    assert.equal(awardResult.skipped, 0);
+    assert.equal(awardResult.awards?.length, 1);
     const savedMeetingEvents = await getDocs(query(collection(database, 'events'), where('name', '==', meetingName)));
     assert.equal(savedMeetingEvents.size, 0, 'awarding meeting points does not create a shared event category');
     const savedMeetingAward = (await getDoc(firstReceiptRef)).data() as MeetingPointAward;
@@ -235,7 +238,10 @@ async function run(): Promise<void> {
     assert.equal((await getDoc(secondReceiptRef)).exists(), false, 'unchecked students must not receive an award record');
 
     const makeUpResult = await awardBulkMeetingPoints(database, [secondMember], meetingName);
-    assert.deepEqual(makeUpResult, { success: true, awarded: 1, skipped: 0 });
+    assert.equal(makeUpResult.success, true);
+    assert.equal(makeUpResult.awarded, 1);
+    assert.equal(makeUpResult.skipped, 0);
+    assert.equal(makeUpResult.awards?.length, 1);
     assert.equal((await getDoc(memberRefs[0])).data()?.totalPoints, 6, 'a repeated run must not re-award the first student');
     assert.equal((await getDoc(memberRefs[1])).data()?.totalPoints, 9, 'a missed student should receive their point on retry');
     assert.equal((await getDoc(memberRefs[1])).data()?.manualPointAdjustment, 2);

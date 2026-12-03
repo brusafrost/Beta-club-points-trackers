@@ -1,5 +1,6 @@
-import { collection, doc, getDocs, query, where, writeBatch, type Firestore } from 'firebase/firestore';
+import { collection, doc, limit, query, where, writeBatch, type Firestore } from 'firebase/firestore';
 import type { EventItem, ServiceActivityType, Submission } from '../types';
+import { getSessionReadBudget, trackedGetDocs } from './firestoreReadBudget';
 
 const MAX_BATCH_WRITES = 500;
 
@@ -7,15 +8,28 @@ async function preserveApprovedTypes(
   database: Firestore,
   event: EventItem
 ): Promise<{ submissions: Submission[]; error?: string }> {
-  const snapshot = await getDocs(query(
+  const pageSize = Math.min(25, getSessionReadBudget().remaining);
+  if (pageSize < 1) return { submissions: [], error: 'The Firestore read budget is exhausted for this tab session.' };
+  const snapshot = await trackedGetDocs(query(
     collection(database, 'submissions'),
-    where('status', '==', 'Approved')
-  ));
+    where('status', '==', 'Approved'),
+    where('category', '==', event.name),
+    limit(pageSize)
+  ), {
+    file: 'eventCatalog.ts',
+    functionName: 'preserveApprovedTypes',
+    collection: 'submissions',
+    maximum: pageSize
+  });
   const matchingSubmissions = snapshot.docs
     .map(document => ({ id: document.id, data: document.data() as Submission }))
     .filter(({ data }) => data.status === 'Approved'
       && !data.activityType
       && data.category.trim().toLowerCase() === event.name.trim().toLowerCase());
+
+  if (snapshot.size === pageSize) {
+    return { submissions: [], error: 'This category has at least 25 approved submissions. Use a staged migration before changing its type.' };
+  }
 
   if (matchingSubmissions.length + 1 > MAX_BATCH_WRITES) {
     return { submissions: [], error: 'Too many existing submissions to safely update this category in one operation.' };

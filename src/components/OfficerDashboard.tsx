@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward } from '../types';
 import { BetaStorage } from '../services/storage';
+import { getSessionReadBudget, resetSessionReadBudget } from '../services/firestoreReadBudget';
 import { getUniqueMembers } from '../utils/memberDeduplicator';
 import { formatDate, formatDateTime, formatFriendlyTimestamp } from '../utils/dateFormatter';
 import { submissionBelongsToMember } from '../utils/submissionBelongsToMember';
@@ -55,6 +56,10 @@ interface OfficerDashboardProps {
   onViewProof: (sub: Submission) => void;
   onViewMemberHistory?: (member: Member) => void;
   onLoadOfficerHistory: () => Promise<{ hasMore: boolean; loaded: number }>;
+  onLoadOfficerPending: () => Promise<{ hasMore: boolean; loaded: number }>;
+  onLoadOfficerRosterPage: () => Promise<{ members: Member[]; hasMore: boolean }>;
+  onLoadOfficerCatalogs: () => Promise<void>;
+  onLoadOfficerAdminPage: (collectionName: 'deletedMembers' | 'auditLogs' | 'meetingPointAwards' | 'oldTranscriptEntries') => Promise<{ hasMore: boolean; loaded: number }>;
 }
 
 export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
@@ -67,7 +72,11 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   onRefresh,
   onViewProof,
   onViewMemberHistory,
-  onLoadOfficerHistory
+  onLoadOfficerHistory,
+  onLoadOfficerPending,
+  onLoadOfficerRosterPage,
+  onLoadOfficerCatalogs,
+  onLoadOfficerAdminPage
 }) => {
   const { showToast } = useToast();
   // 4-tab layout: Inbox, Student History & Transcripts, Tools/Bonus, Settings
@@ -141,16 +150,22 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
 
   useEffect(() => {
     ProofImageStore.getStorageEstimate().then(setStorageEstimate);
-  }, [submissions]);
+  }, []);
 
   const needsHistory = activeTab === 'history'
     || activeTab === 'tools'
     || activeTab === 'students'
     || (activeTab === 'inbox' && inboxFilter !== 'pending');
 
-  useEffect(() => {
-    if (needsHistory) void onLoadOfficerHistory().catch(() => undefined);
-  }, [needsHistory, onLoadOfficerHistory]);
+  const [readError, setReadError] = useState<string | null>(null);
+  const runReadAction = async (action: () => Promise<unknown>) => {
+    setReadError(null);
+    try {
+      await action();
+    } catch (error) {
+      setReadError(error instanceof Error ? error.message : 'Could not load records. Please try again.');
+    }
+  };
 
   const meetingPointPreview = useMemo(() => {
     const membersByStudentId = new Map<string, Member[]>();
@@ -895,11 +910,55 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
         <div className="flex justify-center">
           <button
             type="button"
-            onClick={() => { void onLoadOfficerHistory().catch(() => undefined); }}
+            onClick={() => { void runReadAction(onLoadOfficerHistory); }}
             className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50"
           >
-            Load 25 more historical submissions
+            Load next historical submissions page
           </button>
+        </div>
+      )}
+      {activeTab === 'inbox' && inboxFilter === 'pending' && (
+        <div className="flex justify-center">
+          <button type="button" onClick={() => { void runReadAction(onLoadOfficerPending); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
+            Refresh pending approvals (up to 25)
+          </button>
+        </div>
+      )}
+      {activeTab === 'students' && (
+        <div className="flex justify-center">
+          <button type="button" onClick={() => { void runReadAction(onLoadOfficerRosterPage); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
+            Load next roster page (up to 25)
+          </button>
+        </div>
+      )}
+      {activeTab === 'tools' && (
+        <div className="flex justify-center gap-2">
+          <button type="button" onClick={() => { void runReadAction(onLoadOfficerCatalogs); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
+            Load event and officer catalogs
+          </button>
+          <button type="button" onClick={() => { void runReadAction(() => onLoadOfficerAdminPage('meetingPointAwards')); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
+            Load recent meeting awards
+          </button>
+        </div>
+      )}
+      {readError && (
+        <div role="alert" className="flex flex-col items-center gap-2 text-center text-xs text-red-700">
+          <p>{readError}</p>
+          {readError.toLowerCase().includes('budget')
+            && (readError.toLowerCase().includes('reached')
+              || readError.toLowerCase().includes('exhausted')
+              || readError.toLowerCase().includes('does not have room')) && (
+            <button
+              type="button"
+              onClick={() => {
+                resetSessionReadBudget();
+                setReadError(null);
+              }}
+              className="px-3 py-1.5 rounded-lg border border-red-300 bg-white font-semibold hover:bg-red-50"
+            >
+              Reset tab read budget and continue ({getSessionReadBudget().limit}-read officer limit)
+            </button>
+          )}
         </div>
       )}
 
@@ -921,6 +980,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
           config={config}
           isOfficer
           onRefresh={onRefresh}
+          onLoadMore={onLoadOfficerRosterPage}
           onViewHistory={onViewMemberHistory}
         />
       )}
@@ -931,6 +991,9 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
             <h2 className="text-lg font-bold text-zinc-900">Deleted Member Archive</h2>
             <p className="text-xs text-zinc-500 font-mono">Online backups available to every authorized officer.</p>
           </div>
+          <button type="button" onClick={() => { void runReadAction(() => onLoadOfficerAdminPage('deletedMembers')); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
+            Load next archive page (up to 25)
+          </button>
           {BetaStorage.getDeletedMembers().length === 0 ? (
             <p className="p-8 text-center text-xs text-zinc-500 font-mono border border-dashed border-zinc-200 rounded-xl">No deleted member backups.</p>
           ) : (
@@ -975,6 +1038,9 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
             <h2 className="text-lg font-bold text-zinc-900">Officer Audit Log</h2>
             <p className="text-xs text-zinc-500 font-mono">Shared online history of roster, points, and review changes.</p>
           </div>
+          <button type="button" onClick={() => { void runReadAction(() => onLoadOfficerAdminPage('auditLogs')); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
+            Load next audit page (up to 25)
+          </button>
           <div className="space-y-2 max-h-[560px] overflow-y-auto">
             {BetaStorage.getAuditLogs().length === 0 ? <p className="p-8 text-center text-xs text-zinc-500 font-mono border border-dashed border-zinc-200 rounded-xl">No officer actions recorded yet.</p> : BetaStorage.getAuditLogs().map(log => (
               <div key={log.id} className="p-3 bg-zinc-50 border border-zinc-200 rounded-xl">
