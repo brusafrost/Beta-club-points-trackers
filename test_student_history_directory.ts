@@ -5,7 +5,6 @@ import { BetaStorage } from './src/services/storage.ts';
 import { clearSessionCachePrefix, getSessionReadBudget, resetSessionReadBudgetForTests } from './src/services/firestoreReadBudget.ts';
 import { createPublicDirectoryDocuments, parsePublicDirectoryEntries, PUBLIC_DIRECTORY_BUCKETS, rankPublicDirectory } from './src/services/publicDirectory.ts';
 import { rebuildPublicDirectory } from './scripts/rebuild-public-directory.ts';
-import { getStudentLifetimePoints } from './src/utils/studentLifetimePoints.ts';
 import type { Member, OldTranscriptEntry, Submission } from './src/types/index.ts';
 
 const emulatorAddress = process.env.FIRESTORE_EMULATOR_HOST;
@@ -207,12 +206,7 @@ async function run(): Promise<void> {
     assert.equal(BetaStorage.getMeetingPointAwards().length, 13);
     assert.equal(new Set(BetaStorage.getMeetingPointAwards().map(item => item.id)).size, 13);
     assert.equal(BetaStorage.getOldTranscriptEntriesForMember(targetId).length, 8);
-    assert.equal(
-      getStudentLifetimePoints(20, BetaStorage.getOldTranscriptEntriesForMember(targetId), true),
-      56,
-      'stored member points plus all previous-year transcript entries should form the lifetime total'
-    );
-    assert.equal(getStudentLifetimePoints(20, BetaStorage.getOldTranscriptEntriesForMember(targetId).slice(0, 3), false), null);
+    assert.equal((await getDoc(doc(db, 'members', targetId))).data()?.totalPoints, 20, 'history loading must preserve the stored authoritative point balance');
 
     const updatedPoints = await BetaStorage.setMemberTotalPoints(targetId, 27);
     assert.equal(updatedPoints.success, true);

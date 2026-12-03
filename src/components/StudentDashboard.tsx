@@ -5,7 +5,6 @@ import { formatDate } from '../utils/dateFormatter';
 import { submissionBelongsToMember } from '../utils/submissionBelongsToMember';
 import { resolveServiceActivityType } from '../utils/serviceActivityType';
 import { getActivityPointTotals } from '../utils/activityPointTotals';
-import { getStudentLifetimePoints } from '../utils/studentLifetimePoints';
 import { useToast } from '../context/ToastContext';
 import {
   Clock,
@@ -106,8 +105,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     return totals;
   }, [approvedSubs, officialEvents]);
 
-  const lifetimePoints = getStudentLifetimePoints(Number(member.totalPoints) || 0, myOldTranscriptEntries, historyComplete);
-  const approvedPoints = lifetimePoints ?? (Number(member.totalPoints) || 0);
+  const approvedPoints = Math.max(0, Number(member.totalPoints) || 0);
   const masterPointTotals = getActivityPointTotals(member, approvedSubs, myMeetingPointAwards, events);
   const bonusPoints = approvedSubs
     .filter(s => s.category.toLowerCase().startsWith('bonus:'))
