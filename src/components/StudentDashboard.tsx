@@ -1,10 +1,11 @@
-import React, { useState, useMemo } from 'react';
-import { Member, Submission, AppConfig, MeetingPointAward, EventItem } from '../types';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
+import { Member, Submission, AppConfig, MeetingPointAward, EventItem, OldTranscriptEntry } from '../types';
 import { BetaStorage } from '../services/storage';
 import { formatDate } from '../utils/dateFormatter';
 import { submissionBelongsToMember } from '../utils/submissionBelongsToMember';
 import { resolveServiceActivityType } from '../utils/serviceActivityType';
 import { getActivityPointTotals } from '../utils/activityPointTotals';
+import { getStudentLifetimePoints } from '../utils/studentLifetimePoints';
 import { useToast } from '../context/ToastContext';
 import {
   Clock,
@@ -33,24 +34,36 @@ interface StudentDashboardProps {
   member: Member;
   submissions: Submission[];
   meetingPointAwards: MeetingPointAward[];
+  oldTranscriptEntries: OldTranscriptEntry[];
   events: EventItem[];
   config: AppConfig;
   onNavigateToSubmit: () => void;
   onViewProof: (sub: Submission) => void;
   onRefreshData?: () => Promise<void>;
   onDataChanged?: () => void;
+  historyComplete: boolean;
+  historyHasMore: boolean;
+  historyLoading: boolean;
+  historyError: string | null;
+  onLoadNextHistoryPage: () => Promise<void>;
 }
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   member,
   submissions,
   meetingPointAwards,
+  oldTranscriptEntries,
   events,
   config,
   onNavigateToSubmit,
   onViewProof,
   onRefreshData,
-  onDataChanged
+  onDataChanged,
+  historyComplete,
+  historyHasMore,
+  historyLoading,
+  historyError,
+  onLoadNextHistoryPage
 }) => {
   const { showToast } = useToast();
   const [activeTab, setActiveTab] = useState<'overview' | 'submissions'>('overview');
@@ -59,6 +72,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [isCommentModalOpen, setIsCommentModalOpen] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [inquiryPrefill, setInquiryPrefill] = useState<string>('');
+  const historySentinelRef = useRef<HTMLDivElement | null>(null);
+  const historyRequestActive = useRef(false);
 
   const officers = BetaStorage.getOfficers();
   const officialEvents = events;
@@ -72,8 +87,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     [meetingPointAwards, member.id]
   );
   const myOldTranscriptEntries = useMemo(
-    () => BetaStorage.getOldTranscriptEntriesForMember(member.id),
-    [member.id]
+    () => oldTranscriptEntries.filter(entry => entry.memberId === member.id),
+    [oldTranscriptEntries, member.id]
   );
 
   const approvedSubs = useMemo(() => mySubs.filter(s => s.status === 'Approved'), [mySubs]);
@@ -91,7 +106,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     return totals;
   }, [approvedSubs, officialEvents]);
 
-  const approvedPoints = Math.max(0, Number(member.totalPoints) || 0);
+  const lifetimePoints = getStudentLifetimePoints(Number(member.totalPoints) || 0, myOldTranscriptEntries, historyComplete);
+  const approvedPoints = lifetimePoints ?? (Number(member.totalPoints) || 0);
   const masterPointTotals = getActivityPointTotals(member, approvedSubs, myMeetingPointAwards, events);
   const bonusPoints = approvedSubs
     .filter(s => s.category.toLowerCase().startsWith('bonus:'))
@@ -100,6 +116,42 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const cap = config.pointCap || 40;
   const progressPct = Math.min(100, (approvedPoints / cap) * 100);
   const pointsRemaining = Math.max(0, cap - approvedPoints);
+
+  useEffect(() => {
+    if (
+      activeTab !== 'submissions'
+      || !historyHasMore
+      || historyLoading
+      || historyError
+      || !historySentinelRef.current
+    ) return;
+    const sentinel = historySentinelRef.current;
+    const requestNextPage = () => {
+      if (historyRequestActive.current || !historyHasMore || historyLoading || historyError) return;
+      historyRequestActive.current = true;
+      void onLoadNextHistoryPage().finally(() => {
+        historyRequestActive.current = false;
+      });
+    };
+    const Observer = window.IntersectionObserver;
+    if (typeof Observer === 'function') {
+      const observer = new Observer(entries => {
+        if (entries.some(entry => entry.isIntersecting)) requestNextPage();
+      }, { rootMargin: '800px 0px' });
+      observer.observe(sentinel);
+      return () => observer.disconnect();
+    }
+    const checkPosition = () => {
+      if (sentinel.getBoundingClientRect().top < window.innerHeight + 800) requestNextPage();
+    };
+    window.addEventListener('scroll', checkPosition, { passive: true });
+    window.addEventListener('resize', checkPosition);
+    checkPosition();
+    return () => {
+      window.removeEventListener('scroll', checkPosition);
+      window.removeEventListener('resize', checkPosition);
+    };
+  }, [activeTab, historyHasMore, historyLoading, historyError, onLoadNextHistoryPage]);
 
   // Filtered submissions for the dedicated submissions tab
   const filteredSubs = useMemo(() => {
@@ -157,6 +209,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
   // Export personal transcript CSV
   const handleExportTranscript = () => {
+    if (!historyComplete) {
+      showToast({
+        title: 'Transcript Still Loading',
+        message: 'Open your history and wait for automatic loading to finish before exporting the complete transcript.',
+        type: 'info'
+      });
+      return;
+    }
     const headers = ['Record ID', 'Activity / Adjustment', 'Service Date', 'Hours Logged', 'Points', 'Status', 'Reviewer', 'My Comment', 'Officer Note'];
     const rows = mySubs.map(s => [
       s.id,
@@ -244,20 +304,24 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             {member.name}
           </h1>
           <p className="text-xs sm:text-sm text-zinc-500 font-mono mt-0.5">
-            {member.email} &bull; {pointsRemaining <= 0 ? 'Annual 40-Point Cap Completed!' : `${pointsRemaining.toFixed(1)} pts to annual 40-point cap`}
+            {member.email} &bull; {!historyComplete
+              ? 'Loading complete history for lifetime totals...'
+              : pointsRemaining <= 0
+                ? 'Annual 40-Point Cap Completed!'
+                : `${pointsRemaining.toFixed(1)} pts to annual 40-point cap`}
           </p>
 
           {/* Progress Milestone Bar */}
           <div className="mt-4 max-w-xl space-y-1.5">
             <div className="flex justify-between text-xs font-mono">
-              <span className="text-zinc-700 font-semibold">{approvedPoints.toFixed(1)} / {cap} pts ({progressPct.toFixed(0)}%)</span>
-              <span className="text-zinc-500">{pointsRemaining <= 0 ? 'Cap Met (40.0 pts)' : `${pointsRemaining.toFixed(1)} pts needed`}</span>
+              <span className="text-zinc-700 font-semibold">{historyComplete ? `${approvedPoints.toFixed(1)} / ${cap} pts (${progressPct.toFixed(0)}%)` : `${Number(member.totalPoints || 0).toFixed(1)} stored pts`}</span>
+              <span className="text-zinc-500">{!historyComplete ? 'Prior-year carryover is loading' : pointsRemaining <= 0 ? 'Cap Met (40.0 pts)' : `${pointsRemaining.toFixed(1)} pts needed`}</span>
             </div>
             <div className="h-2.5 w-full bg-zinc-100 rounded-full overflow-hidden border border-zinc-200">
               <div
-                style={{ width: `${progressPct}%` }}
+                style={{ width: `${historyComplete ? progressPct : 0}%` }}
                 className={`h-full rounded-full transition-all duration-500 ${
-                  progressPct >= 100 ? 'bg-emerald-600' : 'bg-zinc-900'
+                  historyComplete && progressPct >= 100 ? 'bg-emerald-600' : 'bg-zinc-900'
                 }`}
               />
             </div>
@@ -285,7 +349,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           <div className="grid grid-cols-3 gap-1 sm:gap-2.5">
             <div className="min-w-0 bg-zinc-50 p-2 sm:p-3 rounded-xl border border-zinc-200 text-center sm:min-w-[85px]">
               <div className="text-[9px] sm:text-[10px] leading-tight font-mono font-semibold uppercase text-zinc-500">Approved</div>
-              <div className="text-xl sm:text-2xl font-bold text-emerald-700 font-mono mt-0.5">{approvedPoints.toFixed(1)}</div>
+              <div className="text-xl sm:text-2xl font-bold text-emerald-700 font-mono mt-0.5">{historyComplete ? approvedPoints.toFixed(1) : `${Number(member.totalPoints || 0).toFixed(1)}*`}</div>
             </div>
             <div className="min-w-0 bg-zinc-50 p-2 sm:p-3 rounded-xl border border-zinc-200 text-center sm:min-w-[85px]">
               <div className="text-[9px] sm:text-[10px] leading-tight font-mono font-semibold uppercase text-zinc-500">Pending</div>
@@ -325,6 +389,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         </div>
       </div>
 
+      {historyComplete ? (
+      <>
       <section aria-label="Service hour requirements" className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <p className="md:col-span-2 text-[11px] text-zinc-600">
           Both service-hour targets must be met separately. Non-Beta hours cannot replace the {config.betaHoursTarget ?? 5} Beta-specific hours.
@@ -390,6 +456,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           );
         })}
       </section>
+      </>
+      ) : (
+        <p role="status" className="rounded-xl border border-zinc-200 bg-white px-4 py-3 text-xs text-zinc-600">
+          Complete service-hour and category totals will appear after your full history loads. Open "My Submissions &amp; Credit History" to load records automatically as you scroll.
+        </p>
+      )}
 
       {/* Main Student Sub-Tabs Navigation */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-200 pb-2">
@@ -418,7 +490,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <FileText className="w-3.5 h-3.5" />
             <span>My Submissions & Credit History</span>
             <span className="px-1.5 py-0.2 rounded-full bg-zinc-200 text-zinc-800 text-[10px] font-mono">
-              {mySubs.length}
+              {historyComplete ? mySubs.length : `${mySubs.length}+`}
             </span>
           </button>
         </div>
@@ -648,8 +720,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             <div className="flex items-center gap-2">
               <button
                 type="button"
+                disabled={!historyComplete}
                 onClick={handleExportTranscript}
-                className="px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 border border-zinc-200 text-zinc-800 rounded-xl text-xs font-mono font-semibold transition-colors flex items-center gap-1.5"
+                className="px-3 py-1.5 bg-zinc-100 hover:bg-zinc-200 border border-zinc-200 text-zinc-800 rounded-xl text-xs font-mono font-semibold transition-colors flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Export CSV</span>
@@ -664,6 +737,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               </button>
             </div>
           </div>
+
+          {!historyComplete && (
+            <p role="status" className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+              Showing the records loaded so far. The complete student-scoped history loads automatically as you scroll; totals and transcript export are withheld until loading completes.
+            </p>
+          )}
 
           {/* Filter Bar & Search */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-zinc-100">
@@ -790,8 +869,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               <h3 className="font-bold text-zinc-800 text-sm">No submissions match your filter</h3>
               <p className="text-xs text-zinc-500 font-mono max-w-sm mx-auto">
                 {mySubs.length === 0
-                  ? "You haven't submitted any service logs yet. Click 'Submit Hours' above to log your first activity."
-                  : 'Try selecting a different filter pill or clearing your search term.'}
+                    ? historyComplete
+                      ? "You haven't submitted any service logs yet. Click 'Submit Hours' above to log your first activity."
+                      : 'No matching records are loaded yet. Continue scrolling to search the rest of your history.'
+                    : historyComplete
+                      ? 'Try selecting a different filter pill or clearing your search term.'
+                      : 'No loaded records match. Continue scrolling to search the rest of your history.'}
               </p>
             </div>
           ) : (
@@ -909,6 +992,23 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 );
               })}
             </div>
+          )}
+
+          <div
+            ref={historySentinelRef}
+            aria-hidden="true"
+            className={historyHasMore ? 'h-2' : 'hidden'}
+          />
+          {historyLoading && (
+            <p role="status" className="py-2 text-center text-xs text-zinc-500">Loading more history...</p>
+          )}
+          {historyError && (
+            <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+              Automatic history loading stopped: {historyError} Use Refresh dashboard to retry.
+            </p>
+          )}
+          {!historyHasMore && historyComplete && (
+            <p className="py-2 text-center text-xs text-zinc-500">All of your records are loaded.</p>
           )}
 
         </div>

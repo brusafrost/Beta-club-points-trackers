@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { AuthSession, Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward } from './types';
+import { AuthSession, Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward, OldTranscriptEntry } from './types';
 import { BetaStorage } from './services/storage';
 import { Navbar } from './components/Navbar';
 import { LoginView } from './components/LoginView';
@@ -11,6 +11,8 @@ import { DeepDiveCharts } from './components/DeepDiveCharts';
 import { OfficerDashboard } from './components/OfficerDashboard';
 import { StudentSettingsModal } from './components/StudentSettingsModal';
 import { ProofModal } from './components/ProofModal';
+import { StudentDirectory } from './components/StudentDirectory';
+import type { PublicDirectoryEntry } from './services/publicDirectory';
 
 import { MemberHistoryModal } from './components/MemberHistoryModal';
 
@@ -21,6 +23,12 @@ export default function App() {
   const [members, setMembers] = useState<Member[]>([]);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
   const [meetingPointAwards, setMeetingPointAwards] = useState<MeetingPointAward[]>([]);
+  const [oldTranscriptEntries, setOldTranscriptEntries] = useState<OldTranscriptEntry[]>([]);
+  const [studentDirectory, setStudentDirectory] = useState<PublicDirectoryEntry[]>([]);
+  const [isStudentDirectoryLoading, setIsStudentDirectoryLoading] = useState(false);
+  const [studentDirectoryError, setStudentDirectoryError] = useState<string | null>(null);
+  const [studentHistoryLoadError, setStudentHistoryLoadError] = useState<string | null>(null);
+  const [isStudentHistoryLoading, setIsStudentHistoryLoading] = useState(false);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [officers, setOfficers] = useState<Officer[]>([]);
   const [activeSection, setActiveSection] = useState<string>('dashboard');
@@ -35,6 +43,7 @@ export default function App() {
     setMembers(BetaStorage.getMembers());
     setSubmissions(BetaStorage.getSubmissions());
     setMeetingPointAwards(BetaStorage.getMeetingPointAwards());
+    setOldTranscriptEntries(BetaStorage.getOldTranscriptEntries());
     setEvents(BetaStorage.getEvents());
     setOfficers(BetaStorage.getOfficers());
   }, []);
@@ -46,12 +55,24 @@ export default function App() {
   const refreshSessionData = useCallback(async () => {
     if (!session) return;
     try {
+      setStudentHistoryLoadError(null);
       await BetaStorage.loadSessionData(session, true);
       refreshAllData();
     } catch (error) {
       setStorageError(error instanceof Error ? error.message : 'Could not refresh data. Please try again.');
     }
   }, [session, refreshAllData]);
+  const loadNextStudentHistoryPage = useCallback(async () => {
+    if (!session || studentHistoryLoadError) return;
+    setIsStudentHistoryLoading(true);
+    try {
+      await BetaStorage.loadNextStudentHistoryPage(session);
+    } catch (error) {
+      setStudentHistoryLoadError(error instanceof Error ? error.message : 'Could not load more student history.');
+    } finally {
+      setIsStudentHistoryLoading(false);
+    }
+  }, [session, studentHistoryLoadError]);
 
   const loadOfficerRosterPage = useCallback(async () => {
     const page = await BetaStorage.loadOfficerRosterPage();
@@ -99,10 +120,26 @@ export default function App() {
     BetaStorage.setOnStorageError(setStorageError);
   }, [refreshAllData]);
 
+  useEffect(() => {
+    if (!session || session.isOfficer || activeSection !== 'roster') return;
+    let active = true;
+    setIsStudentDirectoryLoading(true);
+    setStudentDirectoryError(null);
+    void BetaStorage.loadStudentDirectory()
+      .then(entries => { if (active) setStudentDirectory(entries); })
+      .catch(error => {
+        if (active) setStudentDirectoryError(error instanceof Error ? error.message : 'Could not load the student directory.');
+      })
+      .finally(() => { if (active) setIsStudentDirectoryLoading(false); });
+    return () => { active = false; };
+  }, [session, activeSection]);
 
   const handleLoginSuccess = (newSession: AuthSession) => {
     BetaStorage.setSessionDataScope(newSession);
     setSession(newSession);
+    setStudentHistoryLoadError(null);
+    setStudentDirectory([]);
+    setStudentDirectoryError(null);
     refreshAllData();
     setActiveSection(newSession.isOfficer ? 'officer-dash' : 'dashboard');
     void BetaStorage.loadSessionData(newSession)
@@ -114,6 +151,9 @@ export default function App() {
     BetaStorage.setSessionDataScope(null);
     BetaStorage.clearSession();
     setSession(null);
+    setStudentHistoryLoadError(null);
+    setStudentDirectory([]);
+    setStudentDirectoryError(null);
     setActiveSection('dashboard');
   };
 
@@ -123,6 +163,9 @@ export default function App() {
     : null;
 
   const pendingCount = submissions.filter(s => s.status === 'Pending').length;
+  const studentHistoryStatus = currentMember
+    ? BetaStorage.getStudentHistoryStatus(currentMember.id)
+    : { complete: false, hasMore: false };
 
   if (!session) {
     return (
@@ -176,8 +219,14 @@ export default function App() {
               member={currentMember}
               submissions={submissions}
               meetingPointAwards={meetingPointAwards}
+              oldTranscriptEntries={oldTranscriptEntries}
               events={events}
               config={config}
+              historyComplete={studentHistoryStatus.complete}
+              historyHasMore={studentHistoryStatus.hasMore}
+              historyLoading={isStudentHistoryLoading}
+              historyError={studentHistoryLoadError}
+              onLoadNextHistoryPage={loadNextStudentHistoryPage}
               onNavigateToSubmit={() => setActiveSection('submit')}
               onViewProof={setSelectedProofSub}
               onRefreshData={refreshSessionData}
@@ -208,6 +257,13 @@ export default function App() {
               onRefresh={refreshAllData}
               onViewHistory={setSelectedHistoryMember}
               onLoadMore={loadOfficerRosterPage}
+            />
+          )}
+          {!session.isOfficer && activeSection === 'roster' && (
+            <StudentDirectory
+              members={studentDirectory}
+              isLoading={isStudentDirectoryLoading}
+              error={studentDirectoryError}
             />
           )}
 

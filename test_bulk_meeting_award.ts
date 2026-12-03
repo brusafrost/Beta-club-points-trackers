@@ -23,6 +23,7 @@ import { parseBulkPointEntries } from './src/utils/bulkPointEntryParser.ts';
 import { getActivityPointTotals } from './src/utils/activityPointTotals.ts';
 import type { EventItem, MeetingPointAward, Member, Submission } from './src/types/index.ts';
 import { createBatchApprovalPlan } from './src/utils/batchApprovalPlan.ts';
+import { PUBLIC_DIRECTORY_VERSION, toPublicDirectoryEntry } from './src/services/publicDirectory.ts';
 
 const emulatorAddress = process.env.FIRESTORE_EMULATOR_HOST;
 if (!emulatorAddress) throw new Error('Run this test through the Firestore emulator; refusing to use a non-emulator database.');
@@ -62,6 +63,7 @@ const migrationId = `manual-points-beta-test-${Date.now()}`;
 const migrationMarkerRef = doc(database, 'appMigrations', migrationId);
 const meetingKey = meetingName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
 const memberRefs = [doc(database, 'members', firstMember.id), doc(database, 'members', secondMember.id)];
+const publicDirectoryOtherRef = doc(database, 'publicDirectory', 'grade-other');
 const firstReceiptRef = doc(database, 'meetingPointAwards', `${meetingKey}-${encodeURIComponent(firstMember.id)}`);
 const secondReceiptRef = doc(database, 'meetingPointAwards', `${meetingKey}-${encodeURIComponent(secondMember.id)}`);
 const legacyMeetingName = `Legacy Emulator Meeting ${Date.now()}`;
@@ -161,7 +163,12 @@ async function run(): Promise<void> {
   try {
     await Promise.all([
       setDoc(memberRefs[0], firstMember),
-      setDoc(memberRefs[1], secondMember)
+      setDoc(memberRefs[1], secondMember),
+      setDoc(publicDirectoryOtherRef, {
+        version: PUBLIC_DIRECTORY_VERSION,
+        rebuildId: 'bulk-award-test',
+        members: [toPublicDirectoryEntry(firstMember), toPublicDirectoryEntry(secondMember)]
+      })
     ]);
 
     const bulkEntryResult = await saveOfficerPointEntry(
@@ -322,7 +329,7 @@ async function run(): Promise<void> {
       .filter(snapshot => [meetingName, legacyMeetingName, bulkEntryEventName, preservedEvent.name].includes(snapshot.data().name))
       .map(snapshot => snapshot.ref);
     const testSubmissionRefs = bulkEntryId ? [doc(database, 'submissions', bulkEntryId)] : [];
-    await Promise.all([...memberRefs, ...categorySubmissionRefs, ...testSubmissionRefs, legacyEntryRef, legacyStudentSubmissionRef, ...legacyEventRefs, migrationMarkerRef, ...meetingEvents, ...meetingAudits, firstReceiptRef, secondReceiptRef, legacyReceiptRef].map(reference => deleteDoc(reference).catch(() => undefined)));
+    await Promise.all([...memberRefs, publicDirectoryOtherRef, ...categorySubmissionRefs, ...testSubmissionRefs, legacyEntryRef, legacyStudentSubmissionRef, ...legacyEventRefs, migrationMarkerRef, ...meetingEvents, ...meetingAudits, firstReceiptRef, secondReceiptRef, legacyReceiptRef].map(reference => deleteDoc(reference).catch(() => undefined)));
     await terminate(database);
   }
 }

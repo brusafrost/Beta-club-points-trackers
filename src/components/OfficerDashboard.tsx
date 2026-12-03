@@ -473,7 +473,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     }
   };
 
-  const handleAwardBonus = (e: React.FormEvent) => {
+  const handleAwardBonus = async (e: React.FormEvent) => {
     e.preventDefault();
     const pts = parseFloat(bonusPts);
     if (isNaN(pts) || pts <= 0) {
@@ -485,7 +485,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       return;
     }
 
-    const res = BetaStorage.awardBonusPoints(
+    const res = await BetaStorage.awardBonusPoints(
       bonusMemberId,
       pts,
       bonusReason || 'Officer Discretionary Bonus',
@@ -501,6 +501,8 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       });
       setBonusReason('');
       onRefresh();
+    } else {
+      showToast({ title: 'Bonus Award Failed', message: res.error || 'Could not award points.', type: 'error' });
     }
   };
 
@@ -1010,8 +1012,8 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
-                      const result = BetaStorage.restoreMember(`${archive.id}-${archive.deletedAt}`);
+                    onClick={async () => {
+                      const result = await BetaStorage.restoreMember(`${archive.id}-${archive.deletedAt}`);
                       showToast({ title: result.success ? 'Member Restored' : 'Restore Failed', message: result.success ? `${archive.name} returned to the active roster.` : result.error || 'Could not restore member.', type: result.success ? 'success' : 'error' });
                       onRefresh();
                     }}

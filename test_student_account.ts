@@ -6,6 +6,7 @@ import { db } from './src/firebase.ts';
 import App from './src/App.tsx';
 import { BetaStorage } from './src/services/storage.ts';
 import { clearSessionCachePrefix, getSessionCache, getSessionReadBudget, resetSessionReadBudget, resetSessionReadBudgetForTests, setFirestoreReadTraceForTests, setSessionCache, trackedGetDocs } from './src/services/firestoreReadBudget.ts';
+import { PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION } from './src/services/publicDirectory.ts';
 
 const emulatorAddress = process.env.FIRESTORE_EMULATOR_HOST;
 if (!emulatorAddress) throw new Error('Run this test through the Firestore emulator; refusing to use a non-emulator database.');
@@ -60,6 +61,11 @@ const pendingSubmissionRefs = Array.from({ length: 30 }, (_, index) =>
 
 async function run(): Promise<void> {
   try {
+    await Promise.all(PUBLIC_DIRECTORY_BUCKETS.map(bucket => setDoc(doc(db, 'publicDirectory', `grade-${bucket}`), {
+      version: PUBLIC_DIRECTORY_VERSION,
+      rebuildId: 'student-account-test',
+      members: []
+    })));
     setFirestoreReadTraceForTests(true);
     resetSessionReadBudgetForTests();
     BetaStorage.setSessionDataScope(null);
@@ -145,11 +151,11 @@ async function run(): Promise<void> {
       'a student dashboard query must return only that student’s submissions'
     );
     const dashboardReads = getSessionReadBudget().used;
-    assert.equal(dashboardReads, 5, 'student login and dashboard should avoid a duplicate profile read');
+    assert.equal(dashboardReads, 4, 'student dashboard should read config and one bounded page per personal history collection');
     await BetaStorage.loadSessionData(dashboardSession);
     assert.equal(getSessionReadBudget().used, dashboardReads, 'a dashboard reload within the TTL must use the session cache');
     await BetaStorage.loadSessionData(dashboardSession, true);
-    assert.equal(getSessionReadBudget().used, 9, 'a forced dashboard refresh should add only four bounded read units');
+    assert.equal(getSessionReadBudget().used, 8, 'a forced dashboard refresh should add only config and three bounded history pages');
 
     await setDoc(ownApprovedSubmissionRef, {
       id: ownApprovedSubmissionRef.id,
@@ -161,10 +167,12 @@ async function run(): Promise<void> {
       points: 2
     });
     await setDoc(accountRef, { totalPoints: 2, manualPointAdjustment: 0 }, { merge: true });
-    assert.equal(BetaStorage.updateMemberInline(studentId, 'totalPoints', 2), true);
+    const readsBeforePointEditing = getSessionReadBudget().used;
+    assert.equal(await BetaStorage.updateMemberInline(studentId, 'totalPoints', 2), true);
+    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 2, 'inline point edits read the member and update one directory summary');
     const adjustedPoints = await BetaStorage.setMemberTotalPoints(studentId, 5);
     assert.equal(adjustedPoints.success, true, 'manual point editing should update a member total');
-    assert.equal(getSessionReadBudget().used, 9, 'editing the total should not run an aggregate submission query');
+    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 4, 'editing the total should not run an aggregate submission query');
     assert.equal(BetaStorage.getMemberById(studentId)?.manualPointAdjustment, 3, 'manual adjustments should preserve the existing earned-point portion');
 
     await setDoc(approvalSubmissionRef, {
@@ -187,7 +195,7 @@ async function run(): Promise<void> {
     assert.equal([approval, duplicateApproval].filter(result => result.success).length, 1, 'concurrent approvals should award points exactly once');
     const approvedMember = await getDoc(accountRef);
     assert.equal(approvedMember.data()?.totalPoints, 6, 'approval should increment the stored member total');
-    assert.ok(getSessionReadBudget().used <= readsBeforeApproval + 8, 'approval should read only the affected records, not rescan history');
+    assert.ok(getSessionReadBudget().used <= readsBeforeApproval + 12, 'approval should read only the affected records and summary, not rescan history');
     const rejections = await Promise.all([
       BetaStorage.rejectSubmission(approvalSubmissionRef.id),
       BetaStorage.rejectSubmission(approvalSubmissionRef.id)
@@ -195,7 +203,7 @@ async function run(): Promise<void> {
     assert.equal(rejections.filter(result => result.success).length, 1, 'a repeated rejection must not subtract points twice');
     const rejectedMember = await getDoc(accountRef);
     assert.equal(rejectedMember.data()?.totalPoints, 5, 'rejecting an approved submission should remove its points');
-    assert.ok(getSessionReadBudget().used <= readsBeforeApproval + 16, 'rejection should read only the affected records, not rescan history');
+    assert.ok(getSessionReadBudget().used <= readsBeforeApproval + 20, 'rejection should read only the affected records and summary, not rescan history');
 
     await Promise.all([
       setDoc(officerApprovalRef, {
@@ -267,11 +275,11 @@ async function run(): Promise<void> {
     const secondRosterPage = await BetaStorage.loadOfficerRosterPage();
     assert.equal(secondRosterPage.members.length, 25, 'officers should be able to load a full second roster page');
     assert.equal(secondRosterPage.hasMore, true);
-    assert.equal(getSessionReadBudget().used, 79, 'officer config, approvals, and two full roster pages should fit below 150 reads');
+    assert.equal(getSessionReadBudget().used, 80, 'officer config, approvals, directory synchronization, and two roster pages should fit below 150 reads');
 
     setFirestoreReadTraceForTests(false);
     const emptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));
-    for (let index = 0; index < 71; index++) {
+    for (let index = 0; index < 70; index++) {
       await trackedGetDocs(emptyReadQuery, {
         file: 'test_student_account.ts',
         functionName: 'officerBudgetCeilingTest',
@@ -407,6 +415,7 @@ async function run(): Promise<void> {
       ...matrixMemberRefs,
       ...officerRosterRefs,
       ...pendingSubmissionRefs,
+      ...PUBLIC_DIRECTORY_BUCKETS.map(bucket => doc(db, 'publicDirectory', `grade-${bucket}`)),
       ...createdSubmissionIds.map(id => doc(db, 'submissions', id))
     ].map(reference => deleteDoc(reference).catch(() => undefined)));
     await terminate(db);

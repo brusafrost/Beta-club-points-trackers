@@ -18,6 +18,7 @@ interface ReadBudgetState {
   reads: number;
   reserved: number;
   isOfficer: boolean;
+  studentHistoryPageAllowances: number;
 }
 
 interface ReadTrace {
@@ -36,7 +37,8 @@ let budget: ReadBudgetState = {
   sessionId: '',
   reads: 0,
   reserved: 0,
-  isOfficer: false
+  isOfficer: false,
+  studentHistoryPageAllowances: 0
 };
 let forceTrace = false;
 const memoryCache = new Map<string, CachedValue<unknown>>();
@@ -56,7 +58,10 @@ function readStoredBudget(): ReadBudgetState {
         sessionId: parsed.sessionId,
         reads: Number(parsed.reads),
         reserved: Number(parsed.reserved),
-        isOfficer: parsed.isOfficer === true
+        isOfficer: parsed.isOfficer === true,
+        studentHistoryPageAllowances: Number.isInteger(parsed.studentHistoryPageAllowances)
+          ? Number(parsed.studentHistoryPageAllowances)
+          : 0
       };
     }
   } catch (error) {
@@ -82,7 +87,9 @@ function ensureBudget(): void {
 }
 
 function currentReadLimit(): number {
-  return budget.isOfficer ? OFFICER_SESSION_READ_LIMIT : STUDENT_SESSION_READ_LIMIT;
+  return budget.isOfficer
+    ? OFFICER_SESSION_READ_LIMIT
+    : STUDENT_SESSION_READ_LIMIT + budget.studentHistoryPageAllowances * 30;
 }
 
 function traceRead(trace: ReadTrace, docsRead: number, cache: 'app' | 'firestore-cache' | 'server-response', budgetUnits = Math.max(1, docsRead)): void {
@@ -185,9 +192,27 @@ export function getSessionReadBudget(): { used: number; remaining: number; limit
   };
 }
 
-export function setSessionReadBudgetRole(isOfficer: boolean): void {
+export function setSessionReadBudgetRole(isOfficer: boolean, sessionId: string): void {
   ensureBudget();
+  if (budget.sessionId !== sessionId) {
+    const preserveLoginReads = (budget.sessionId === '' || budget.sessionId === 'anonymous')
+      && sessionId !== 'anonymous';
+    budget = {
+      sessionId,
+      reads: preserveLoginReads ? budget.reads : 0,
+      reserved: 0,
+      isOfficer,
+      studentHistoryPageAllowances: 0
+    };
+  }
   budget.isOfficer = isOfficer;
+  saveBudget();
+}
+
+export function grantStudentHistoryPageReadAllowance(): void {
+  ensureBudget();
+  if (budget.isOfficer) return;
+  budget.studentHistoryPageAllowances += 1;
   saveBudget();
 }
 
@@ -279,7 +304,7 @@ export function clearSessionCachePrefix(prefix: string): void {
 }
 
 export function resetSessionReadBudgetForTests(): void {
-  budget = { sessionId: 'test', reads: 0, reserved: 0, isOfficer: false };
+  budget = { sessionId: 'test', reads: 0, reserved: 0, isOfficer: false, studentHistoryPageAllowances: 0 };
   memoryCache.clear();
   if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(SESSION_STATE_KEY);
 }

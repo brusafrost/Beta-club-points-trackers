@@ -1,13 +1,12 @@
 import { doc, setDoc, type Firestore } from 'firebase/firestore';
 import type { Member, Submission } from '../types';
 
-export async function saveOfficerPointEntry(
-  database: Firestore,
+export function createOfficerPointEntry(
   member: Member,
   category: string,
   points: number,
   notes: string
-): Promise<{ success: boolean; submission?: Submission; error?: string }> {
+): { success: boolean; submission?: Submission; error?: string } {
   const categoryName = category.trim();
   if (!Number.isFinite(points) || points <= 0 || !categoryName) {
     return { success: false, error: 'Student, event, and positive points are required.' };
@@ -30,9 +29,21 @@ export async function saveOfficerPointEntry(
     officerNotes: notes.trim() || 'Entered by officer'
   };
 
+  return { success: true, submission };
+}
+
+export async function saveOfficerPointEntry(
+  database: Firestore,
+  member: Member,
+  category: string,
+  points: number,
+  notes: string
+): Promise<{ success: boolean; submission?: Submission; error?: string }> {
+  const result = createOfficerPointEntry(member, category, points, notes);
+  if (!result.success || !result.submission) return result;
   try {
-    await setDoc(doc(database, 'submissions', submission.id), submission);
-    return { success: true, submission };
+    await setDoc(doc(database, 'submissions', result.submission.id), result.submission);
+    return result;
   } catch {
     return { success: false, error: 'Could not save this point entry.' };
   }

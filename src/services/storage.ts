@@ -1,15 +1,16 @@
 
 import { Member, DeletedMember, AuditLog, Submission, EventItem, Officer, AppConfig, AuthSession, SubmissionStatus, MeetingPointAward, OldTranscriptEntry } from '../types';
-import { collection, doc, setDoc, deleteDoc, writeBatch, limit, query, runTransaction, where, or, orderBy, startAfter, documentId, increment } from 'firebase/firestore';
+import { collection, doc, setDoc, deleteDoc, writeBatch, limit, query, runTransaction, where, or, orderBy, startAfter, documentId, increment, type Firestore } from 'firebase/firestore';
 import { db } from '../firebase';
-import { clearSessionCache, clearSessionCachePrefix, getSessionCache, getSessionReadBudget, setSessionCache, setSessionReadBudgetRole, trackedGetDoc, trackedGetDocs, trackedTransactionGet } from './firestoreReadBudget';
+import { clearSessionCache, clearSessionCachePrefix, getSessionCache, getSessionReadBudget, grantStudentHistoryPageReadAllowance, setSessionCache, setSessionReadBudgetRole, trackedGetDoc, trackedGetDocs, trackedTransactionGet } from './firestoreReadBudget';
 import { awardBulkMeetingPoints } from './bulkMeetingPoints';
 import { parseOldTranscriptImportText } from '../utils/oldTranscriptImportParser';
-import { saveOfficerPointEntry } from './officerPointEntries';
+import { createOfficerPointEntry } from './officerPointEntries';
 import { submissionBelongsToMember } from '../utils/submissionBelongsToMember';
 import { resolveServiceActivityType } from '../utils/serviceActivityType';
 import { deleteEventCategory, updateEventCategory } from './eventCatalog';
 import { createBatchApprovalPlan } from '../utils/batchApprovalPlan';
+import { parsePublicDirectoryEntries, PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION, syncPublicDirectoryMembers, toPublicDirectoryEntry, type PublicDirectoryEntry } from './publicDirectory';
 
 // Local cache
 let localMembers: Member[] = [];
@@ -17,6 +18,8 @@ let localDeletedMembers: DeletedMember[] = [];
 let localAuditLogs: AuditLog[] = [];
 let localMeetingPointAwards: MeetingPointAward[] = [];
 let localOldTranscriptEntries: OldTranscriptEntry[] = [];
+let localPublicDirectory: PublicDirectoryEntry[] = [];
+let localPublicDirectoryLoaded = false;
 let localSubmissions: Submission[] = [];
 let officerHistoricalSubmissions: Submission[] = [];
 let officerHistoricalSubmissionsPromise: Promise<{ hasMore: boolean; loaded: number }> | null = null;
@@ -27,6 +30,7 @@ let localOfficers: Officer[] = [];
 let transcriptEntriesScope: string | null = null;
 let meetingPointAwardsScope: string | null = null;
 let submissionsScope: string | null = null;
+let publicDirectoryScope: string | null = null;
 let memberScope: string | null = null;
 let catalogCache: { events: EventItem[]; officers: Officer[] } | null = null;
 let officerRosterCursor: { name: string; id: string } | null = null;
@@ -61,13 +65,24 @@ let onStorageErrorCallback: ((message: string) => void) | null = null;
 
 type PageLoadResult = { hasMore: boolean; loaded: number };
 type RosterPageLoadResult = { members: Member[]; hasMore: boolean };
+type StudentHistoryCollection = 'submissions' | 'meetingPointAwards' | 'oldTranscriptEntries';
+interface StudentHistoryCursor {
+  cursor: string | null;
+  hasMore: boolean;
+  page: number;
+}
+
+const STUDENT_HISTORY_PAGE_SIZE = 10;
+const studentHistoryStates = new Map<string, Record<StudentHistoryCollection, StudentHistoryCursor>>();
 
 const inFlightReads = {
   studentData: new Map<string, Promise<void>>(),
   pendingSubmissions: new Map<string, Promise<PageLoadResult>>(),
   roster: new Map<string, Promise<RosterPageLoadResult>>(),
   catalogs: new Map<string, Promise<void>>(),
-  adminPages: new Map<string, Promise<PageLoadResult>>()
+  adminPages: new Map<string, Promise<PageLoadResult>>(),
+  studentHistoryPages: new Map<string, Promise<void>>(),
+  studentDirectories: new Map<string, Promise<PublicDirectoryEntry[]>>()
 };
 
 function coalesceInFlight<T>(
@@ -86,8 +101,31 @@ function coalesceInFlight<T>(
   return request;
 }
 
+function createStudentHistoryState(): Record<StudentHistoryCollection, StudentHistoryCursor> {
+  return {
+    submissions: { cursor: null, hasMore: true, page: 0 },
+    meetingPointAwards: { cursor: null, hasMore: true, page: 0 },
+    oldTranscriptEntries: { cursor: null, hasMore: true, page: 0 }
+  };
+}
+
+function mergeById<T extends { id: string }>(existing: T[], additions: T[]): T[] {
+  return [...new Map([...existing, ...additions].map(item => [item.id, item])).values()];
+}
+
 function triggerChange() {
   if (onChangeCallback) onChangeCallback();
+}
+
+function applyLocalPublicDirectoryChanges(removedMembers: Member[], addedMembers: Member[]): void {
+  clearSessionCache('student-directory-v1');
+  if (!localPublicDirectoryLoaded) return;
+  const removedIds = new Set(removedMembers.map(member => member.id));
+  localPublicDirectory = mergeById(
+    localPublicDirectory.filter(entry => !removedIds.has(entry.id)),
+    addedMembers.map(toPublicDirectoryEntry)
+  ).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  setSessionCache('student-directory-v1', localPublicDirectory);
 }
 
 function reportFirestoreError(operation: string, error: unknown): void {
@@ -194,92 +232,146 @@ export class BetaStorage {
     await this.initialize(force);
     if (session.isOfficer) return;
 
-    const cacheKey = `student-dashboard-${session.memberId}`;
-    if (force) clearSessionCache(cacheKey);
-    const cached = force ? null : getSessionCache<{
-      submissions: Submission[];
-      awards: MeetingPointAward[];
-      transcript: OldTranscriptEntry[];
-    }>(cacheKey);
-    if (cached) {
-      localSubmissions = cached.submissions;
-      localMeetingPointAwards = cached.awards;
-      localOldTranscriptEntries = cached.transcript;
-      triggerChange();
-      return;
+    const memberId = session.memberId;
+    if (!memberId) throw new Error('The student session is missing its member ID.');
+    const refreshingHistory = force && studentHistoryStates.has(memberId);
+    if (force || !studentHistoryStates.has(memberId)) {
+      studentHistoryStates.set(memberId, createStudentHistoryState());
+      if (force) {
+        localSubmissions = [];
+        localMeetingPointAwards = [];
+        localOldTranscriptEntries = [];
+        clearSessionCachePrefix(`student-history-v1-${memberId}-`);
+        if (refreshingHistory) grantStudentHistoryPageReadAllowance();
+      }
     }
 
-    const member = localMembers.find(profile => profile.id === session.memberId);
+    const member = localMembers.find(profile => profile.id === memberId);
     if (!member) {
-      const memberSnapshot = await trackedGetDoc(doc(db, 'members', session.memberId), {
+      const memberSnapshot = await trackedGetDoc(doc(db, 'members', memberId), {
         file: 'storage.ts',
         functionName: 'loadSessionData',
         collection: 'members',
         maximum: 1
       });
       if (!memberSnapshot.exists()) throw new Error('The student profile could not be found.');
-      localMembers = [memberSnapshot.data() as Member];
+      localMembers = [{ ...memberSnapshot.data(), id: memberSnapshot.id } as Member];
     }
 
-    const budget = getSessionReadBudget().remaining;
-    let remaining = budget;
-    const submissionLimit = Math.min(15, remaining);
-    if (submissionLimit > 0) {
-      const submissionQuery = query(
-        collection(db, 'submissions'),
-        or(
-          where('studentEmail', '==', session.email.trim().toLowerCase()),
-          where('studentId', '==', session.memberId)
-        ),
-        limit(submissionLimit)
-      );
-      const snapshot = await trackedGetDocs(submissionQuery, {
+    await Promise.all([
+      this.loadStudentHistoryCollectionPage(session, 'submissions'),
+      this.loadStudentHistoryCollectionPage(session, 'meetingPointAwards'),
+      this.loadStudentHistoryCollectionPage(session, 'oldTranscriptEntries')
+    ]);
+  }
+
+  private static loadStudentHistoryCollectionPage(
+    session: AuthSession,
+    collectionName: StudentHistoryCollection
+  ): Promise<void> {
+    const memberId = session.memberId;
+    if (!memberId) return Promise.reject(new Error('The student session is missing its member ID.'));
+    const state = studentHistoryStates.get(memberId) || createStudentHistoryState();
+    studentHistoryStates.set(memberId, state);
+    const pageState = state[collectionName];
+    if (!pageState.hasMore) return Promise.resolve();
+    const pageNumber = pageState.page;
+    const requestKey = `${memberId}:${collectionName}:${pageNumber}`;
+
+    return coalesceInFlight(inFlightReads.studentHistoryPages, requestKey, async () => {
+      const cacheKey = `student-history-v1-${memberId}-${collectionName}-${pageNumber}`;
+      const cached = getSessionCache<{
+        rows: Array<Submission | MeetingPointAward | OldTranscriptEntry>;
+        cursor: string | null;
+        hasMore: boolean;
+      }>(cacheKey);
+      if (cached) {
+        pageState.cursor = cached.cursor;
+        pageState.hasMore = cached.hasMore;
+        pageState.page += 1;
+        if (memberScope === `member:${memberId}`) this.appendStudentHistory(collectionName, cached.rows);
+        return;
+      }
+
+      let historyQuery;
+      if (collectionName === 'submissions') {
+        historyQuery = query(
+          collection(db, 'submissions'),
+          or(
+            where('studentEmail', '==', session.email.trim().toLowerCase()),
+            where('studentId', '==', memberId)
+          ),
+          orderBy(documentId(), 'desc'),
+          limit(STUDENT_HISTORY_PAGE_SIZE)
+        );
+      } else if (collectionName === 'meetingPointAwards') {
+        historyQuery = query(
+          collection(db, 'meetingPointAwards'),
+          where('memberId', '==', memberId),
+          orderBy(documentId(), 'desc'),
+          limit(STUDENT_HISTORY_PAGE_SIZE)
+        );
+      } else {
+        historyQuery = query(
+          collection(db, 'oldTranscriptEntries'),
+          where('memberId', '==', memberId),
+          orderBy(documentId(), 'desc'),
+          limit(STUDENT_HISTORY_PAGE_SIZE)
+        );
+      }
+      if (pageState.cursor) historyQuery = query(historyQuery, startAfter(pageState.cursor));
+
+      const snapshot = await trackedGetDocs(historyQuery, {
         file: 'storage.ts',
-        functionName: 'loadSessionData',
-        collection: 'submissions',
-        maximum: submissionLimit
+        functionName: `loadStudentHistory:${collectionName}`,
+        collection: collectionName,
+        maximum: STUDENT_HISTORY_PAGE_SIZE
       });
-      localSubmissions = snapshot.docs.map(document => document.data() as Submission);
-      remaining = getSessionReadBudget().remaining;
-    }
-
-    const awardsLimit = Math.min(5, remaining);
-    if (awardsLimit > 0) {
-      const snapshot = await trackedGetDocs(query(
-        collection(db, 'meetingPointAwards'),
-        where('memberId', '==', session.memberId),
-        limit(awardsLimit)
-      ), {
-        file: 'storage.ts',
-        functionName: 'loadSessionData',
-        collection: 'meetingPointAwards',
-        maximum: awardsLimit
-      });
-      localMeetingPointAwards = snapshot.docs.map(document => document.data() as MeetingPointAward);
-      remaining = getSessionReadBudget().remaining;
-    }
-
-    const transcriptLimit = Math.min(3, remaining);
-    if (transcriptLimit > 0) {
-      const snapshot = await trackedGetDocs(query(
-        collection(db, 'oldTranscriptEntries'),
-        where('memberId', '==', session.memberId),
-        limit(transcriptLimit)
-      ), {
-        file: 'storage.ts',
-        functionName: 'loadSessionData',
-        collection: 'oldTranscriptEntries',
-        maximum: transcriptLimit
-      });
-      localOldTranscriptEntries = snapshot.docs.map(document => document.data() as OldTranscriptEntry);
-    }
-
-    setSessionCache(cacheKey, {
-      submissions: localSubmissions,
-      awards: localMeetingPointAwards,
-      transcript: localOldTranscriptEntries
+      const rows = snapshot.docs.map(document => ({ ...(document.data() as Record<string, unknown>), id: document.id })) as Array<
+        Submission | MeetingPointAward | OldTranscriptEntry
+      >;
+      pageState.cursor = snapshot.docs.at(-1)?.id || pageState.cursor;
+      pageState.hasMore = snapshot.size === STUDENT_HISTORY_PAGE_SIZE;
+      pageState.page += 1;
+      setSessionCache(cacheKey, { rows, cursor: pageState.cursor, hasMore: pageState.hasMore });
+      if (memberScope === `member:${memberId}`) this.appendStudentHistory(collectionName, rows);
     });
+  }
+
+  private static appendStudentHistory(
+    collectionName: StudentHistoryCollection,
+    rows: Array<Submission | MeetingPointAward | OldTranscriptEntry>
+  ): void {
+    if (collectionName === 'submissions') {
+      localSubmissions = mergeById(localSubmissions, rows as Submission[]);
+    } else if (collectionName === 'meetingPointAwards') {
+      localMeetingPointAwards = mergeById(localMeetingPointAwards, rows as MeetingPointAward[]);
+    } else {
+      localOldTranscriptEntries = mergeById(localOldTranscriptEntries, rows as OldTranscriptEntry[]);
+    }
     triggerChange();
+  }
+
+  public static loadNextStudentHistoryPage(session: AuthSession): Promise<void> {
+    if (session.isOfficer || !session.memberId) {
+      return Promise.reject(new Error('Student history is only available to a signed-in student.'));
+    }
+    const state = studentHistoryStates.get(session.memberId);
+    if (!state || !Object.values(state).some(page => page.hasMore)) return Promise.resolve();
+    return coalesceInFlight(inFlightReads.studentHistoryPages, `${session.memberId}:next-page`, async () => {
+      grantStudentHistoryPageReadAllowance();
+      await Promise.all([
+        this.loadStudentHistoryCollectionPage(session, 'submissions'),
+        this.loadStudentHistoryCollectionPage(session, 'meetingPointAwards'),
+        this.loadStudentHistoryCollectionPage(session, 'oldTranscriptEntries')
+      ]);
+    });
+  }
+
+  public static getStudentHistoryStatus(memberId: string): { complete: boolean; hasMore: boolean } {
+    const state = studentHistoryStates.get(memberId);
+    const hasMore = !!state && Object.values(state).some(page => page.hasMore);
+    return { complete: !!state && !hasMore, hasMore };
   }
 
   public static loadOfficerPendingSubmissions(force = false): Promise<PageLoadResult> {
@@ -515,6 +607,39 @@ export class BetaStorage {
   // ---- SYNCHRONOUS GETTERS ----
   public static getConfig(): AppConfig { return localConfig; }
   public static getMembers(): Member[] { return [...localMembers]; }
+  public static getStudentDirectory(): PublicDirectoryEntry[] { return [...localPublicDirectory]; }
+  public static loadStudentDirectory(): Promise<PublicDirectoryEntry[]> {
+    const cached = getSessionCache<PublicDirectoryEntry[]>('student-directory-v1');
+    if (cached) {
+      localPublicDirectory = parsePublicDirectoryEntries(cached);
+      localPublicDirectoryLoaded = true;
+      return Promise.resolve([...localPublicDirectory]);
+    }
+    return coalesceInFlight(inFlightReads.studentDirectories, 'public-directory', async () => {
+      const snapshots = await Promise.all(PUBLIC_DIRECTORY_BUCKETS.map(bucket =>
+        trackedGetDoc(doc(db, 'publicDirectory', `grade-${bucket}`), {
+          file: 'storage.ts',
+          functionName: 'loadStudentDirectory',
+          collection: 'publicDirectory',
+          maximum: 1
+        })
+      ));
+      if (snapshots.some(snapshot => !snapshot.exists())) {
+        throw new Error('The student directory has not been initialized. An officer must run the one-time roster projection rebuild.');
+      }
+      const rebuildIds = snapshots.map(snapshot => String(snapshot.data().rebuildId || ''));
+      if (!rebuildIds[0] || rebuildIds.some(id => id !== rebuildIds[0])) {
+        throw new Error('The student directory projection is incomplete. An officer must rerun the guarded roster rebuild.');
+      }
+      localPublicDirectory = snapshots.flatMap(snapshot =>
+        parsePublicDirectoryEntries(snapshot.data().members)
+      ).sort((a, b) => b.totalPoints - a.totalPoints || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      localPublicDirectoryLoaded = true;
+      setSessionCache('student-directory-v1', localPublicDirectory);
+      triggerChange();
+      return [...localPublicDirectory];
+    });
+  }
   public static getDeletedMembers(): DeletedMember[] { return [...localDeletedMembers]; }
   public static getAuditLogs(): AuditLog[] { return [...localAuditLogs]; }
   public static getMeetingPointAwards(): MeetingPointAward[] { return [...localMeetingPointAwards]; }
@@ -586,8 +711,8 @@ export class BetaStorage {
   }
   public static setSessionDataScope(session: AuthSession | null): void {
     const isOfficer = session?.isOfficer === true;
-    setSessionReadBudgetRole(isOfficer);
     const nextMemberScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
+    setSessionReadBudgetRole(isOfficer, nextMemberScope || 'anonymous');
     if (nextMemberScope !== memberScope) {
       const signedInMember = !isOfficer && session
         ? localMembers.find(profile => profile.id === session.memberId)
@@ -609,6 +734,8 @@ export class BetaStorage {
       officerHistoricalSubmissionsPromise = null;
       officerHistoricalSubmissionsCursor = null;
       officerHistoricalSubmissionsHasMore = true;
+      studentHistoryStates.clear();
+      inFlightReads.studentHistoryPages.clear();
     }
 
     const meetingScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
@@ -825,6 +952,7 @@ export class BetaStorage {
           maximum: 1
         });
         if (existingMember.exists()) return false;
+        await syncPublicDirectoryMembers(db, transaction, [], [newMember]);
         transaction.set(memberRef, newMember);
         return true;
       });
@@ -856,24 +984,33 @@ export class BetaStorage {
     const duplicate = studentId && localMembers.some(m => m.id !== memberId && m.studentId === studentId.trim());
     if (duplicate) return { success: false, error: 'Student ID already belongs to another member.' };
     try {
-      await setDoc(doc(db, 'members', member.id), {
-        firstName,
-        lastName,
-        name: `${firstName} ${lastName}`.trim(),
-        email: newEmail.toLowerCase(),
-        gradeLevel: gradeLevel || member.gradeLevel,
-        studentId: studentId?.trim() || member.studentId
-      }, { merge: true });
-      localMembers = localMembers.map(existing => existing.id === memberId ? {
-        ...existing,
-        firstName,
-        lastName,
-        name: `${firstName} ${lastName}`.trim(),
-        email: newEmail.toLowerCase(),
-        gradeLevel: gradeLevel || member.gradeLevel,
-        studentId: studentId?.trim() || member.studentId
-      } : existing);
+      const memberRef = doc(db, 'members', member.id);
+      const updatedMember = await runTransaction(db, async transaction => {
+        const snapshot = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'updateProfile',
+          collection: 'members',
+          maximum: 1
+        });
+        if (!snapshot.exists()) throw new Error('Member not found.');
+        const current = { ...snapshot.data(), id: snapshot.id } as Member;
+        const updated = {
+          ...current,
+          firstName,
+          lastName,
+          name: `${firstName} ${lastName}`.trim(),
+          email: newEmail.toLowerCase(),
+          gradeLevel: gradeLevel || current.gradeLevel,
+          studentId: studentId?.trim() || current.studentId
+        };
+        await syncPublicDirectoryMembers(db, transaction, [current], [updated]);
+        transaction.set(memberRef, updated);
+        return updated;
+      });
+      localMembers = localMembers.map(existing => existing.id === memberId ? updatedMember : existing);
+      applyLocalPublicDirectoryChanges([member], [updatedMember]);
       clearSessionCache(`student-dashboard-${memberId}`);
+      clearSessionCachePrefix(`student-history-v1-${memberId}-`);
       clearSessionCachePrefix('officer-roster-');
       triggerChange();
       return { success: true };
@@ -886,19 +1023,40 @@ export class BetaStorage {
     const member = this.getMemberById(memberId);
     if (!member) return { success: false, error: 'Member not found.' };
     if (!Number.isFinite(desiredTotal) || desiredTotal < 0) return { success: false, error: 'Enter a valid non-negative point total.' };
-    const earnedPoints = (Number(member.totalPoints) || 0) - (Number(member.manualPointAdjustment) || 0);
-    const adjustment = Math.round((desiredTotal - earnedPoints) * 10) / 10;
-    await setDoc(doc(db, 'members', member.id), {
-      totalPoints: Math.round(desiredTotal * 10) / 10,
-      manualPointAdjustment: adjustment
-    }, { merge: true });
+    const memberRef = doc(db, 'members', member.id);
+    let updatedMember: Member;
+    try {
+      updatedMember = await runTransaction(db, async transaction => {
+        const snapshot = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'setMemberTotalPoints',
+          collection: 'members',
+          maximum: 1
+        });
+        if (!snapshot.exists()) throw new Error('Member not found.');
+        const current = { ...snapshot.data(), id: snapshot.id } as Member;
+        const earnedPoints = (Number(current.totalPoints) || 0) - (Number(current.manualPointAdjustment) || 0);
+        const adjustment = Math.round((desiredTotal - earnedPoints) * 10) / 10;
+        const updated = {
+          ...current,
+          totalPoints: Math.round(desiredTotal * 10) / 10,
+          manualPointAdjustment: adjustment
+        };
+        await syncPublicDirectoryMembers(db, transaction, [current], [updated]);
+        transaction.set(memberRef, updated);
+        return updated;
+      });
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
     localMembers = localMembers.map(existing => existing.id === member.id
-      ? { ...existing, totalPoints: Math.round(desiredTotal * 10) / 10, manualPointAdjustment: adjustment }
+      ? updatedMember
       : existing);
+    applyLocalPublicDirectoryChanges([member], [updatedMember]);
     clearSessionCachePrefix('officer-roster-');
     clearSessionCache(`student-dashboard-${member.id}`);
     triggerChange();
-    this.log('Manual points adjustment', member.name, `Total set to ${desiredTotal.toFixed(1)} points; adjustment ${adjustment.toFixed(1)}.`);
+    this.log('Manual points adjustment', member.name, `Total set to ${desiredTotal.toFixed(1)} points; adjustment ${(Number(updatedMember.manualPointAdjustment) || 0).toFixed(1)}.`);
     return { success: true };
   }
 
@@ -908,12 +1066,11 @@ export class BetaStorage {
       .filter((member): member is Member => !!member);
     const result = await awardBulkMeetingPoints(db, uniqueMembers, meetingName);
     if (result.success && result.awards?.length) {
-      const awardedIds = new Set(result.awards.map(award => award.memberId));
-      localMembers = localMembers.map(member => awardedIds.has(member.id) ? {
-        ...member,
-        totalPoints: (Number(member.totalPoints) || 0) + 1,
-        manualPointAdjustment: (Number(member.manualPointAdjustment) || 0) + 1
-      } : member);
+      const updatedMembers = result.updatedMembers || [];
+      const updatedById = new Map(updatedMembers.map(member => [member.id, member]));
+      const previousMembers = localMembers.filter(member => updatedById.has(member.id));
+      localMembers = localMembers.map(member => updatedById.get(member.id) || member);
+      applyLocalPublicDirectoryChanges(previousMembers, updatedMembers);
       localMeetingPointAwards = [...result.awards, ...localMeetingPointAwards];
       clearSessionCachePrefix('officer-roster-');
       uniqueMembers.forEach(member => clearSessionCache(`student-dashboard-${member.id}`));
@@ -922,32 +1079,77 @@ export class BetaStorage {
     return result;
   }
 
-  public static updateMemberInline(id: string, field: 'firstName' | 'lastName' | 'email' | 'totalPoints' | 'gradeLevel', value: string | number): boolean {
+  public static async updateMemberInline(id: string, field: 'firstName' | 'lastName' | 'email' | 'totalPoints' | 'gradeLevel', value: string | number): Promise<boolean> {
     const member = localMembers.find(m => m.id === id);
     if (!member) return false;
-    const updated = { ...member, [field]: value };
-    if (field === 'firstName' || field === 'lastName') {
-      updated.name = `${updated.firstName} ${updated.lastName}`.trim();
+    try {
+      const memberRef = doc(db, 'members', id);
+      const updated = await runTransaction(db, async transaction => {
+        const snapshot = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'updateMemberInline',
+          collection: 'members',
+          maximum: 1
+        });
+        if (!snapshot.exists()) return null;
+        const current = { ...snapshot.data(), id } as Member;
+        const next = { ...current, [field]: value };
+        if (field === 'firstName' || field === 'lastName') {
+          next.name = `${next.firstName} ${next.lastName}`.trim();
+        }
+        if (field === 'totalPoints') next.totalPoints = Number(value);
+        if (field === 'gradeLevel') next.gradeLevel = Number(value);
+        await syncPublicDirectoryMembers(db, transaction, [current], [next]);
+        transaction.set(memberRef, next);
+        return next;
+      });
+      if (!updated) return false;
+      localMembers = localMembers.map(existing => existing.id === id ? updated : existing);
+      applyLocalPublicDirectoryChanges([member], [updated]);
+      clearSessionCachePrefix('officer-roster-');
+      clearSessionCache(`student-dashboard-${id}`);
+      triggerChange();
+      return true;
+    } catch (error) {
+      reportFirestoreError('Could not update member details', error);
+      return false;
     }
-    setDoc(doc(db, 'members', id), updated);
-    localMembers = localMembers.map(existing => existing.id === id ? updated : existing);
-    clearSessionCachePrefix('officer-roster-');
-    clearSessionCache(`student-dashboard-${id}`);
-    triggerChange();
-    return true;
   }
 
-  public static removeMember(id: string): void {
+  public static async removeMember(id: string): Promise<{ success: boolean; error?: string }> {
     const member = this.getMemberById(id);
-    if (!member) return;
+    if (!member) return { success: false, error: 'Member not found.' };
     const archive: DeletedMember = { ...member, deletedAt: new Date().toISOString() };
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'deletedMembers', `${member.id}-${archive.deletedAt}`), archive);
-    batch.delete(doc(db, 'members', id));
-    localSubmissions
-      .filter(sub => submissionBelongsToMember(sub, member))
-      .forEach(sub => batch.delete(doc(db, 'submissions', sub.id)));
-    batch.commit();
+    try {
+      await runTransaction(db, async transaction => {
+        const memberRef = doc(db, 'members', id);
+        const snapshot = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'removeMember',
+          collection: 'members',
+          maximum: 1
+        });
+        if (!snapshot.exists()) throw new Error('Member not found.');
+        const current = { ...snapshot.data(), id: snapshot.id } as Member;
+        await syncPublicDirectoryMembers(db, transaction, [current], []);
+        transaction.set(doc(db, 'deletedMembers', `${member.id}-${archive.deletedAt}`), {
+          ...current,
+          deletedAt: archive.deletedAt
+        });
+        transaction.delete(memberRef);
+      });
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    const submissionsBatch = writeBatch(db);
+    const removedSubmissions = localSubmissions.filter(sub => submissionBelongsToMember(sub, member));
+    removedSubmissions.forEach(sub => submissionsBatch.delete(doc(db, 'submissions', sub.id)));
+    try {
+      if (removedSubmissions.length) await submissionsBatch.commit();
+    } catch (error) {
+      reportFirestoreError('Member was archived, but loaded submissions could not be removed', error);
+    }
+    applyLocalPublicDirectoryChanges([member], []);
     localMembers = localMembers.filter(existing => existing.id !== id);
     localDeletedMembers = [archive, ...localDeletedMembers];
     localSubmissions = localSubmissions.filter(submission => !submissionBelongsToMember(submission, member));
@@ -958,16 +1160,36 @@ export class BetaStorage {
     clearSessionCachePrefix('officer-history-');
     triggerChange();
     this.log('Member removed', member.name, 'Profile archived and active submissions removed.');
+    return { success: true };
   }
 
-  public static restoreMember(archiveId: string): { success: boolean; error?: string } {
+  public static async restoreMember(archiveId: string): Promise<{ success: boolean; error?: string }> {
     const archive = localDeletedMembers.find(member => `${member.id}-${member.deletedAt}` === archiveId);
     if (!archive) return { success: false, error: 'Archived member not found.' };
     const { deletedAt, ...member } = archive;
     if (this.getMemberById(member.id)) return { success: false, error: 'A current member already uses this record.' };
-    setDoc(doc(db, 'members', member.id), member);
-    deleteDoc(doc(db, 'deletedMembers', archiveId));
-    localMembers = [...localMembers, member];
+    let restoredMember: Member;
+    try {
+      restoredMember = await runTransaction(db, async transaction => {
+        const memberRef = doc(db, 'members', member.id);
+        const memberSnapshot = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'restoreMember',
+          collection: 'members',
+          maximum: 1
+        });
+        if (memberSnapshot.exists()) throw new Error('A current member already uses this record.');
+        const updated = { ...member, id: member.id };
+        await syncPublicDirectoryMembers(db, transaction, [], [updated]);
+        transaction.set(memberRef, updated);
+        transaction.delete(doc(db, 'deletedMembers', archiveId));
+        return updated;
+      });
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    applyLocalPublicDirectoryChanges([], [restoredMember]);
+    localMembers = [...localMembers, restoredMember];
     localDeletedMembers = localDeletedMembers.filter(existing => `${existing.id}-${existing.deletedAt}` !== archiveId);
     clearSessionCache(`student-dashboard-${member.id}`);
     clearSessionCachePrefix('officer-roster-');
@@ -997,7 +1219,6 @@ export class BetaStorage {
 
   public static async bulkImportMembers(rawText: string): Promise<{ added: number; updated: number; merged: number }> {
     const lines = rawText.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean);
-    const batch = writeBatch(db);
     const importedMembers: Member[] = [];
     const knownEmails = new Set(localMembers.map(member => member.email.toLowerCase()));
     for (const line of lines) {
@@ -1034,11 +1255,17 @@ export class BetaStorage {
         hasPassword: false,
         createdAt: new Date().toISOString()
       };
-      batch.set(doc(db, 'members', newId), member);
       importedMembers.push(member);
     }
-    if (importedMembers.length) await batch.commit();
+    for (let offset = 0; offset < importedMembers.length; offset += 400) {
+      const chunk = importedMembers.slice(offset, offset + 400);
+      await runTransaction(db, async transaction => {
+        await syncPublicDirectoryMembers(db, transaction, [], chunk);
+        chunk.forEach(member => transaction.set(doc(db, 'members', member.id), member));
+      });
+    }
     localMembers = [...localMembers, ...importedMembers];
+    applyLocalPublicDirectoryChanges([], importedMembers);
     clearSessionCachePrefix('officer-roster-');
     triggerChange();
     return { added: importedMembers.length, updated: 0, merged: 0 };
@@ -1170,6 +1397,14 @@ export class BetaStorage {
         const currentMember = memberSnapshot.data() as Member;
         const currentPoints = Number(currentMember.totalPoints) || 0;
         const pointsAwarded = Math.min(requested, Math.max(0, localConfig.pointCap - currentPoints));
+        const currentMemberWithId = { ...currentMember, id: memberSnapshot.id };
+        const updatedMember = {
+          ...currentMemberWithId,
+          totalPoints: Math.round((currentPoints + pointsAwarded) * 10) / 10
+        };
+        if (pointsAwarded > 0) {
+          await syncPublicDirectoryMembers(db, transaction, [currentMemberWithId], [updatedMember]);
+        }
         const nextSubmission: Submission = {
           ...currentSubmission,
           ...(approvedActivityType ? { activityType: approvedActivityType } : {}),
@@ -1196,8 +1431,14 @@ export class BetaStorage {
       ? { ...existing, totalPoints: newTotal }
       : existing);
     if (actual > 0) {
+      const currentMember = localMembers.find(existing => existing.id === member.id) || member;
+      applyLocalPublicDirectoryChanges([currentMember], [{
+        ...currentMember,
+        totalPoints: newTotal
+      }]);
       clearSessionCachePrefix('officer-roster-');
       clearSessionCache(`student-dashboard-${member.id}`);
+      clearSessionCachePrefix(`student-history-v1-${member.id}-`);
     }
     upsertLocalSubmission(updatedSub);
     triggerChange();
@@ -1256,6 +1497,9 @@ export class BetaStorage {
           if (!memberSnapshot.exists()) return { error: 'The student profile no longer exists.' };
           const currentTotal = Number((memberSnapshot.data() as Member).totalPoints) || 0;
           nextTotal = Math.max(0, Math.round((currentTotal - currentSubmission.points) * 10) / 10);
+          const currentMember = { ...memberSnapshot.data(), id: member.id } as Member;
+          const updatedMember = { ...currentMember, totalPoints: nextTotal };
+          await syncPublicDirectoryMembers(db, transaction, [currentMember], [updatedMember]);
           transaction.update(memberRef, { totalPoints: nextTotal });
         }
 
@@ -1276,6 +1520,11 @@ export class BetaStorage {
     }
 
     if (member && newTotal !== null) {
+      const currentMember = localMembers.find(existing => existing.id === member.id) || member;
+      applyLocalPublicDirectoryChanges([currentMember], [{
+        ...currentMember,
+        totalPoints: newTotal
+      }]);
       localMembers = localMembers.map(existing => existing.id === member.id
         ? { ...existing, totalPoints: newTotal }
         : existing);
@@ -1288,32 +1537,52 @@ export class BetaStorage {
     return { success: true };
   }
 
-  public static awardBonusPoints(memberId: string, points: number, reason: string, allowOverCap: boolean): { success: boolean; actualPoints: number; capMsg?: string; error?: string } {
+  public static async awardBonusPoints(memberId: string, points: number, reason: string, allowOverCap: boolean): Promise<{ success: boolean; actualPoints: number; capMsg?: string; error?: string }> {
     const member = this.getMemberById(memberId);
     if (!member) return { success: false, actualPoints: 0, error: 'Not found' };
-    const current = member.totalPoints;
-    const actual = allowOverCap ? points : Math.min(points, Math.max(0, localConfig.pointCap - current));
-    
     const newSub: Submission = {
       id: `bonus-${Date.now()}`, studentName: member.name, studentId: member.studentId, studentEmail: member.email, category: `Bonus: ${reason}`,
-      hours: 0, points: actual, date: new Date().toISOString().split('T')[0], assignedTo: 'Officer',
+      hours: 0, points: 0, date: new Date().toISOString().split('T')[0], assignedTo: 'Officer',
       proofUrl: '', status: 'Approved', timestamp: new Date().toISOString(), officerNotes: `Awarded by officer: ${reason}`
     };
-    setDoc(doc(db, 'submissions', newSub.id), newSub);
-    upsertLocalSubmission(newSub);
-    if (actual > 0) {
-      const newTotal = Math.round(((Number(member.totalPoints) || 0) + actual) * 10) / 10;
-      localMembers = localMembers.map(existing => existing.id === member.id
-        ? { ...existing, totalPoints: newTotal }
-        : existing);
-      clearSessionCachePrefix('officer-roster-');
-      clearSessionCache(`student-dashboard-${member.id}`);
-      setDoc(doc(db, 'members', member.id), { totalPoints: increment(actual) }, { merge: true })
-        .catch(error => reportFirestoreError('Could not update member points after bonus award', error));
-      triggerChange();
+    try {
+      const memberRef = doc(db, 'members', member.id);
+      const result = await runTransaction(db, async transaction => {
+        const snapshot = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'awardBonusPoints',
+          collection: 'members',
+          maximum: 1
+        });
+        if (!snapshot.exists()) throw new Error('Member not found.');
+        const currentMember = { ...snapshot.data(), id: snapshot.id } as Member;
+        const current = Number(currentMember.totalPoints) || 0;
+        const actual = allowOverCap ? points : Math.min(points, Math.max(0, localConfig.pointCap - current));
+        const updatedMember = { ...currentMember, totalPoints: Math.round((current + actual) * 10) / 10 };
+        if (actual > 0) {
+          await syncPublicDirectoryMembers(db, transaction, [currentMember], [updatedMember]);
+          transaction.update(memberRef, { totalPoints: increment(actual) });
+        }
+        transaction.set(doc(db, 'submissions', newSub.id), { ...newSub, points: actual });
+        return { actual, updatedMember };
+      });
+      newSub.points = result.actual;
+      upsertLocalSubmission(newSub);
+      if (result.actual > 0) {
+        localMembers = localMembers.map(existing => existing.id === member.id ? result.updatedMember : existing);
+        applyLocalPublicDirectoryChanges([member], [result.updatedMember]);
+        clearSessionCachePrefix('officer-roster-');
+        clearSessionCache(`student-dashboard-${member.id}`);
+        clearSessionCachePrefix(`student-history-v1-${member.id}-`);
+        triggerChange();
+      }
+      this.log('Bonus awarded', member.name, `${result.actual.toFixed(1)} points: ${reason}`);
+      const capMsg = result.actual < points ? ` (Capped at ${result.actual.toFixed(1)} due to cap)` : '';
+      return { success: true, actualPoints: result.actual, capMsg };
+    } catch (error) {
+      reportFirestoreError('Could not award bonus points', error);
+      return { success: false, actualPoints: 0, error: error instanceof Error ? error.message : 'Could not award points.' };
     }
-    this.log('Bonus awarded', member.name, `${actual.toFixed(1)} points: ${reason}`);
-    return { success: true, actualPoints: actual };
   }
 
   public static async addOfficerPointsEntry(memberId: string, category: string, points: number, notes: string): Promise<{ success: boolean; error?: string }> {
@@ -1321,19 +1590,41 @@ export class BetaStorage {
     if (!member) {
       return { success: false, error: 'Student, event, and positive points are required.' };
     }
-    const result = await saveOfficerPointEntry(db, member, category, points, notes);
+    const result = createOfficerPointEntry(member, category, points, notes);
     if (!result.success || !result.submission) return { success: false, error: result.error };
-    upsertLocalSubmission(result.submission);
-    const newTotal = Math.round(((Number(member.totalPoints) || 0) + result.submission.points) * 10) / 10;
-    await setDoc(doc(db, 'members', member.id), { totalPoints: newTotal }, { merge: true });
-    localMembers = localMembers.map(existing => existing.id === member.id
-      ? { ...existing, totalPoints: newTotal }
-      : existing);
-    clearSessionCachePrefix('officer-roster-');
-    clearSessionCache(`student-dashboard-${member.id}`);
-    triggerChange();
-    this.log('Officer points added', member.name, `${result.submission.category}: ${result.submission.points.toFixed(1)} points.`);
-    return { success: true };
+    try {
+      const memberRef = doc(db, 'members', member.id);
+      const updatedMember = await runTransaction(db, async transaction => {
+        const snapshot = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'addOfficerPointsEntry',
+          collection: 'members',
+          maximum: 1
+        });
+        if (!snapshot.exists()) throw new Error('Member not found.');
+        const currentMember = { ...snapshot.data(), id: snapshot.id } as Member;
+        const updated = {
+          ...currentMember,
+          totalPoints: Math.round(((Number(currentMember.totalPoints) || 0) + result.submission!.points) * 10) / 10
+        };
+        await syncPublicDirectoryMembers(db, transaction, [currentMember], [updated]);
+        transaction.set(doc(db, 'submissions', result.submission!.id), result.submission!);
+        transaction.update(memberRef, { totalPoints: updated.totalPoints });
+        return updated;
+      });
+      upsertLocalSubmission(result.submission);
+      localMembers = localMembers.map(existing => existing.id === member.id ? updatedMember : existing);
+      applyLocalPublicDirectoryChanges([member], [updatedMember]);
+      clearSessionCachePrefix('officer-roster-');
+      clearSessionCache(`student-dashboard-${member.id}`);
+      clearSessionCachePrefix(`student-history-v1-${member.id}-`);
+      triggerChange();
+      this.log('Officer points added', member.name, `${result.submission.category}: ${result.submission.points.toFixed(1)} points.`);
+      return { success: true };
+    } catch (error) {
+      reportFirestoreError('Could not save officer points', error);
+      return { success: false, error: error instanceof Error ? error.message : 'Could not save this point entry.' };
+    }
   }
 
   public static async importOldTranscriptEntries(rawText: string, defaultSourceYear?: string): Promise<{ success: boolean; saved: number; review: number; duplicate: number; skipped: number; error?: string }> {
@@ -1412,52 +1703,84 @@ export class BetaStorage {
     if (plan.approvals.length === 0) {
       return { success: true, count: 0, skipped: plan.skipped, capped: plan.capped };
     }
-    const updatedMemberTotals = new Map(localMembers.map(member => [member.id, Number(member.totalPoints) || 0]));
-    plan.approvals.forEach(approval => {
-      updatedMemberTotals.set(approval.memberId, (updatedMemberTotals.get(approval.memberId) || 0) + approval.points);
-    });
-    const batch = writeBatch(db);
-    plan.approvals.forEach(approval => {
-      batch.update(doc(db, 'submissions', approval.submissionId), {
-        status: 'Approved',
-        points: approval.points,
-        ...(approval.activityType ? { activityType: approval.activityType } : {})
-      });
-    });
-    const changedMemberIds = new Set(plan.approvals.map(approval => approval.memberId));
-    changedMemberIds.forEach(memberId => {
-      const totalPoints = updatedMemberTotals.get(memberId);
-      if (totalPoints !== undefined) {
-        batch.update(doc(db, 'members', memberId), {
-          totalPoints: Math.round(totalPoints * 10) / 10
-        });
-      }
-    });
     try {
-      await batch.commit();
-      plan.approvals.forEach(approval => {
-        const submission = localSubmissions.find(item => item.id === approval.submissionId);
-        if (submission) {
-          upsertLocalSubmission({
-            ...submission,
+      const result = await runTransaction(db, async transaction => {
+        const submissionSnapshots = await Promise.all(plan.approvals.map(approval =>
+          trackedTransactionGet(transaction, doc(db, 'submissions', approval.submissionId), {
+            file: 'storage.ts',
+            functionName: 'batchApproveAllPending',
+            collection: 'submissions',
+            maximum: 1
+          })
+        ));
+        const memberIds = [...new Set(plan.approvals.map(approval => approval.memberId))];
+        const memberSnapshots = await Promise.all(memberIds.map(memberId =>
+          trackedTransactionGet(transaction, doc(db, 'members', memberId), {
+            file: 'storage.ts',
+            functionName: 'batchApproveAllPending',
+            collection: 'members',
+            maximum: 1
+          })
+        ));
+        const currentMembers = memberSnapshots
+          .filter(snapshot => snapshot.exists())
+          .map(snapshot => ({ ...snapshot.data(), id: snapshot.id } as Member));
+        const currentMembersById = new Map(currentMembers.map(member => [member.id, member]));
+        const totals = new Map(currentMembers.map(member => [member.id, Number(member.totalPoints) || 0]));
+        const approvals: Array<{ submission: Submission; points: number; activityType?: Submission['activityType'] }> = [];
+        let capped = 0;
+        plan.approvals.forEach((approval, index) => {
+          const submissionSnapshot = submissionSnapshots[index];
+          const member = currentMembersById.get(approval.memberId);
+          if (!submissionSnapshot.exists() || !member) return;
+          const submission = { ...submissionSnapshot.data(), id: submissionSnapshot.id } as Submission;
+          if (submission.status !== 'Pending') return;
+          const currentTotal = totals.get(member.id) || 0;
+          const points = Math.min(approval.points, Math.max(0, localConfig.pointCap - currentTotal));
+          if (points < approval.points) capped += 1;
+          totals.set(member.id, Math.round((currentTotal + points) * 10) / 10);
+          approvals.push({ submission, points, activityType: approval.activityType });
+        });
+        const updatedMembers = currentMembers
+          .filter(member => totals.get(member.id) !== Number(member.totalPoints || 0))
+          .map(member => ({ ...member, totalPoints: totals.get(member.id) || 0 }));
+        await syncPublicDirectoryMembers(db, transaction, currentMembers.filter(member => updatedMembers.some(updated => updated.id === member.id)), updatedMembers);
+        approvals.forEach(approval => {
+          transaction.update(doc(db, 'submissions', approval.submission.id), {
             status: 'Approved',
             points: approval.points,
             ...(approval.activityType ? { activityType: approval.activityType } : {})
           });
-        }
+        });
+        updatedMembers.forEach(member => transaction.update(doc(db, 'members', member.id), { totalPoints: member.totalPoints }));
+        return { approvals, updatedMembers, capped };
       });
-      localMembers = localMembers.map(member => changedMemberIds.has(member.id)
-        ? { ...member, totalPoints: Math.round((updatedMemberTotals.get(member.id) || 0) * 10) / 10 }
-        : member);
-      changedMemberIds.forEach(memberId => {
-        clearSessionCache(`student-dashboard-${memberId}`);
+
+      result.approvals.forEach(approval => {
+        upsertLocalSubmission({
+          ...approval.submission,
+          status: 'Approved',
+          points: approval.points,
+          ...(approval.activityType ? { activityType: approval.activityType } : {})
+        });
+      });
+      const oldMembers = localMembers.filter(member => result.updatedMembers.some(updated => updated.id === member.id));
+      const updatedById = new Map(result.updatedMembers.map(member => [member.id, member]));
+      localMembers = localMembers.map(member => updatedById.get(member.id) || member);
+      applyLocalPublicDirectoryChanges(oldMembers, result.updatedMembers);
+      result.updatedMembers.forEach(member => {
+        clearSessionCache(`student-dashboard-${member.id}`);
+        clearSessionCachePrefix(`student-history-v1-${member.id}-`);
       });
       clearSessionCachePrefix('officer-roster-');
       triggerChange();
-      this.log('Bulk approval', `${plan.approvals.length} submissions`, `${plan.skipped} unclassified or unmatched submissions left pending; ${plan.capped} approvals reduced to remain within the point cap.`);
-      return { success: true, count: plan.approvals.length, skipped: plan.skipped, capped: plan.capped };
-    } catch {
-      return { success: false, count: 0, skipped: pending.length, capped: 0, error: 'The batch could not be saved. No submissions were approved.' };
+      const skipped = pending.length - result.approvals.length;
+      const capped = plan.capped + result.capped;
+      this.log('Bulk approval', `${result.approvals.length} submissions`, `${skipped} unclassified, unmatched, or changed submissions left pending; ${capped} approvals reduced to remain within the point cap.`);
+      return { success: true, count: result.approvals.length, skipped, capped };
+    } catch (error) {
+      reportFirestoreError('Could not approve the pending submission batch', error);
+      return { success: false, count: 0, skipped: pending.length, capped: 0, error: error instanceof Error ? error.message : 'The batch could not be saved.' };
     }
   }
 
