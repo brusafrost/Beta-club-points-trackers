@@ -91,9 +91,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     return totals;
   }, [approvedSubs, officialEvents]);
 
-  const approvedEventAndBonusPoints = approvedSubs.reduce((sum, s) => sum + (s.points || 0), 0);
-  const oldTranscriptCarryoverPoints = myOldTranscriptEntries.reduce((sum, entry) => sum + (entry.points || 0), 0);
-  const approvedPoints = Math.max(0, approvedEventAndBonusPoints + (Number(member.manualPointAdjustment) || 0) + oldTranscriptCarryoverPoints);
+  const approvedPoints = Math.max(0, Number(member.totalPoints) || 0);
   const masterPointTotals = getActivityPointTotals(member, approvedSubs, myMeetingPointAwards, events);
   const bonusPoints = approvedSubs
     .filter(s => s.category.toLowerCase().startsWith('bonus:'))
