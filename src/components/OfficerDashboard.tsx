@@ -434,7 +434,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     onRefresh();
   };
 
-  const handleSaveReviewModal = () => {
+  const handleSaveReviewModal = async () => {
     if (!reviewSub) return;
     const pts = parseFloat(customPts);
     const validPts = isNaN(pts) ? reviewSub.points : pts;
@@ -443,7 +443,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       showToast({ title: 'Service Type Required', message: 'Choose whether these hours count as Beta-specific or Non-Beta before approving.', type: 'error' });
       return;
     }
-    const res = BetaStorage.approveSubmission(reviewSub.id, validPts, reviewNote, activityType || undefined);
+    const res = await BetaStorage.approveSubmission(reviewSub.id, validPts, reviewNote, activityType || undefined);
     if (res.success) {
       showToast({
         title: 'Submission Approved',
@@ -452,12 +452,14 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       });
       setReviewSub(null);
       onRefresh();
+    } else {
+      showToast({ title: 'Approval Failed', message: res.error || 'The submission was not approved.', type: 'error' });
     }
   };
 
-  const handleRejectReviewModal = () => {
+  const handleRejectReviewModal = async () => {
     if (!reviewSub) return;
-    const res = BetaStorage.rejectSubmission(reviewSub.id, reviewNote);
+    const res = await BetaStorage.rejectSubmission(reviewSub.id, reviewNote);
     if (res.success) {
       showToast({
         title: 'Submission Rejected',
@@ -466,6 +468,8 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       });
       setReviewSub(null);
       onRefresh();
+    } else {
+      showToast({ title: 'Rejection Failed', message: res.error || 'The submission was not rejected.', type: 'error' });
     }
   };
 

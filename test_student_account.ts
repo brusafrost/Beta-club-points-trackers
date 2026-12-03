@@ -44,6 +44,8 @@ const accountRef = doc(db, 'members', studentId);
 const legacyDuplicateRef = doc(db, 'members', `${studentId}-legacy`);
 const ownSubmissionRef = doc(db, 'submissions', `scope-own-${studentId}`);
 const ownApprovedSubmissionRef = doc(db, 'submissions', `scope-approved-own-${studentId}`);
+const approvalSubmissionRef = doc(db, 'submissions', `scope-approval-${studentId}`);
+const officerApprovalRef = doc(db, 'submissions', `zz-officer-approval-${studentId}`);
 const otherSubmissionRef = doc(db, 'submissions', `scope-other-${studentId}`);
 const createdSubmissionIds: string[] = [];
 const matrixMemberRefs = Array.from({ length: 28 }, (_, index) =>
@@ -127,7 +129,11 @@ async function run(): Promise<void> {
       name: dashboardLogin.member?.name || ''
     };
     BetaStorage.setSessionDataScope(dashboardSession);
-    await BetaStorage.loadSessionData(dashboardSession);
+    assert.equal(BetaStorage.getMembers().length, 1, 'student sign-in should keep the matching profile already read during login');
+    await Promise.all([
+      BetaStorage.loadSessionData(dashboardSession),
+      BetaStorage.loadSessionData(dashboardSession)
+    ]);
     assert.deepEqual(
       BetaStorage.getMembers().map(profile => profile.id),
       [studentId],
@@ -139,11 +145,11 @@ async function run(): Promise<void> {
       'a student dashboard query must return only that student’s submissions'
     );
     const dashboardReads = getSessionReadBudget().used;
-    assert.equal(dashboardReads, 6, 'login plus initial profile, submission, award, transcript, and config fetches should cost six emulator read units');
+    assert.equal(dashboardReads, 5, 'student login and dashboard should avoid a duplicate profile read');
     await BetaStorage.loadSessionData(dashboardSession);
     assert.equal(getSessionReadBudget().used, dashboardReads, 'a dashboard reload within the TTL must use the session cache');
     await BetaStorage.loadSessionData(dashboardSession, true);
-    assert.equal(getSessionReadBudget().used, 10, 'a forced dashboard refresh should add only four bounded read units');
+    assert.equal(getSessionReadBudget().used, 9, 'a forced dashboard refresh should add only four bounded read units');
 
     await setDoc(ownApprovedSubmissionRef, {
       id: ownApprovedSubmissionRef.id,
@@ -154,11 +160,55 @@ async function run(): Promise<void> {
       status: 'Approved',
       points: 2
     });
+    await setDoc(accountRef, { totalPoints: 2, manualPointAdjustment: 0 }, { merge: true });
+    assert.equal(BetaStorage.updateMemberInline(studentId, 'totalPoints', 2), true);
     const adjustedPoints = await BetaStorage.setMemberTotalPoints(studentId, 5);
-    assert.equal(adjustedPoints.success, true, 'approved-point aggregation should update a member total');
-    assert.equal(getSessionReadBudget().used, 11, 'the aggregate query should be tracked as one estimated read');
+    assert.equal(adjustedPoints.success, true, 'manual point editing should update a member total');
+    assert.equal(getSessionReadBudget().used, 9, 'editing the total should not run an aggregate submission query');
+    assert.equal(BetaStorage.getMemberById(studentId)?.manualPointAdjustment, 3, 'manual adjustments should preserve the existing earned-point portion');
+
+    await setDoc(approvalSubmissionRef, {
+      id: approvalSubmissionRef.id,
+      studentName: expectedOriginalName,
+      studentId,
+      studentEmail: registeredAccount?.email,
+      timestamp: new Date().toISOString(),
+      category: 'Officer Bonus Test',
+      status: 'Pending',
+      points: 1,
+      hours: 0
+    });
+    await BetaStorage.loadSessionData(dashboardSession, true);
+    const readsBeforeApproval = getSessionReadBudget().used;
+    const [approval, duplicateApproval] = await Promise.all([
+      BetaStorage.approveSubmission(approvalSubmissionRef.id),
+      BetaStorage.approveSubmission(approvalSubmissionRef.id)
+    ]);
+    assert.equal([approval, duplicateApproval].filter(result => result.success).length, 1, 'concurrent approvals should award points exactly once');
+    const approvedMember = await getDoc(accountRef);
+    assert.equal(approvedMember.data()?.totalPoints, 6, 'approval should increment the stored member total');
+    assert.ok(getSessionReadBudget().used <= readsBeforeApproval + 8, 'approval should read only the affected records, not rescan history');
+    const rejections = await Promise.all([
+      BetaStorage.rejectSubmission(approvalSubmissionRef.id),
+      BetaStorage.rejectSubmission(approvalSubmissionRef.id)
+    ]);
+    assert.equal(rejections.filter(result => result.success).length, 1, 'a repeated rejection must not subtract points twice');
+    const rejectedMember = await getDoc(accountRef);
+    assert.equal(rejectedMember.data()?.totalPoints, 5, 'rejecting an approved submission should remove its points');
+    assert.ok(getSessionReadBudget().used <= readsBeforeApproval + 16, 'rejection should read only the affected records, not rescan history');
 
     await Promise.all([
+      setDoc(officerApprovalRef, {
+        id: officerApprovalRef.id,
+        studentName: expectedOriginalName,
+        studentId,
+        studentEmail: registeredAccount?.email,
+        timestamp: new Date().toISOString(),
+        category: 'Officer Approval Test',
+        status: 'Pending',
+        points: 1,
+        hours: 0
+      }),
       ...pendingSubmissionRefs.map((reference, index) => setDoc(reference, {
         id: reference.id,
         studentId: `${studentId}-pending-${index}`,
@@ -197,19 +247,31 @@ async function run(): Promise<void> {
     });
     await BetaStorage.loadSessionData({ token: 'officer-test-token', email: 'officer@example.invalid', isOfficer: true });
     assert.equal(getSessionReadBudget().limit, 150, 'officer sessions should receive the 150-read ceiling');
-    const pendingPage = await BetaStorage.loadOfficerPendingSubmissions();
+    const [pendingPage, duplicatePendingPage] = await Promise.all([
+      BetaStorage.loadOfficerPendingSubmissions(),
+      BetaStorage.loadOfficerPendingSubmissions()
+    ]);
     assert.equal(pendingPage.loaded, 25, 'officer pending queue should be capped at 25 records');
-    const firstRosterPage = await BetaStorage.loadOfficerRosterPage();
+    assert.deepEqual(duplicatePendingPage, pendingPage, 'concurrent pending-page requests should share a single Firestore query');
+    assert.equal(BetaStorage.getMembers().length, 0, 'loading the pending queue should not fetch the full roster');
+    const approvalWithoutRoster = await BetaStorage.approveSubmission(officerApprovalRef.id);
+    assert.equal(approvalWithoutRoster.success, true, 'officers should be able to approve a submission without first loading the full roster');
+    assert.equal((await getDoc(accountRef)).data()?.totalPoints, 6, 'approval should find and update only the submitting member');
+    const [firstRosterPage, duplicateRosterPage] = await Promise.all([
+      BetaStorage.loadOfficerRosterPage(),
+      BetaStorage.loadOfficerRosterPage()
+    ]);
     assert.equal(firstRosterPage.members.length, 25, 'the first officer roster page should load 25 records');
+    assert.deepEqual(duplicateRosterPage, firstRosterPage, 'concurrent roster-page requests should share a single Firestore query');
     assert.equal(firstRosterPage.hasMore, true);
     const secondRosterPage = await BetaStorage.loadOfficerRosterPage();
     assert.equal(secondRosterPage.members.length, 25, 'officers should be able to load a full second roster page');
     assert.equal(secondRosterPage.hasMore, true);
-    assert.equal(getSessionReadBudget().used, 76, 'officer config, approvals, and two full roster pages should fit below 150 reads');
+    assert.equal(getSessionReadBudget().used, 79, 'officer config, approvals, and two full roster pages should fit below 150 reads');
 
     setFirestoreReadTraceForTests(false);
     const emptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));
-    for (let index = 0; index < 74; index++) {
+    for (let index = 0; index < 71; index++) {
       await trackedGetDocs(emptyReadQuery, {
         file: 'test_student_account.ts',
         functionName: 'officerBudgetCeilingTest',
@@ -254,7 +316,11 @@ async function run(): Promise<void> {
       isOfficer: false,
       memberId: studentId
     });
-    assert.equal(BetaStorage.getMembers().length, 0, 'switching from an officer session must not retain the roster in a student session');
+    assert.deepEqual(
+      BetaStorage.getMembers().map(profile => profile.id),
+      [studentId],
+      'switching to a student session must retain only that student profile'
+    );
     assert.equal(getSessionReadBudget().used, 0, 'entering a student session must not load the shared student directory');
     assert.equal(getSessionReadBudget().limit, 40, 'regular student sessions must retain the 40-read ceiling');
     resetSessionReadBudget();
@@ -335,6 +401,8 @@ async function run(): Promise<void> {
       legacyDuplicateRef,
       ownSubmissionRef,
       ownApprovedSubmissionRef,
+      approvalSubmissionRef,
+      officerApprovalRef,
       otherSubmissionRef,
       ...matrixMemberRefs,
       ...officerRosterRefs,

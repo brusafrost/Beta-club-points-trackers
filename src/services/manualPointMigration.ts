@@ -1,4 +1,4 @@
-import { collection, doc, documentId, getDocs, limit, orderBy, query, startAfter, where, writeBatch, type Firestore } from 'firebase/firestore';
+import { collection, doc, documentId, limit, orderBy, query, startAfter, where, writeBatch, type Firestore } from 'firebase/firestore';
 import type { EventItem, Submission } from '../types';
 import { getSessionReadBudget, trackedGetDoc, trackedGetDocs } from './firestoreReadBudget';
 

@@ -1,8 +1,8 @@
 
 import { Member, DeletedMember, AuditLog, Submission, EventItem, Officer, AppConfig, AuthSession, SubmissionStatus, MeetingPointAward, OldTranscriptEntry } from '../types';
-import { collection, doc, setDoc, deleteDoc, writeBatch, limit, query, runTransaction, where, or, and, orderBy, startAfter, documentId, sum } from 'firebase/firestore';
+import { collection, doc, setDoc, deleteDoc, writeBatch, limit, query, runTransaction, where, or, orderBy, startAfter, documentId, increment } from 'firebase/firestore';
 import { db } from '../firebase';
-import { clearSessionCache, clearSessionCachePrefix, getSessionCache, getSessionReadBudget, setSessionCache, setSessionReadBudgetRole, trackedGetAggregate, trackedGetDoc, trackedGetDocs, trackedTransactionGet } from './firestoreReadBudget';
+import { clearSessionCache, clearSessionCachePrefix, getSessionCache, getSessionReadBudget, setSessionCache, setSessionReadBudgetRole, trackedGetDoc, trackedGetDocs, trackedTransactionGet } from './firestoreReadBudget';
 import { awardBulkMeetingPoints } from './bulkMeetingPoints';
 import { parseOldTranscriptImportText } from '../utils/oldTranscriptImportParser';
 import { saveOfficerPointEntry } from './officerPointEntries';
@@ -59,6 +59,33 @@ const DEFAULT_OFFICER_CODE = 'beta4216';
 let onChangeCallback: (() => void) | null = null;
 let onStorageErrorCallback: ((message: string) => void) | null = null;
 
+type PageLoadResult = { hasMore: boolean; loaded: number };
+type RosterPageLoadResult = { members: Member[]; hasMore: boolean };
+
+const inFlightReads = {
+  studentData: new Map<string, Promise<void>>(),
+  pendingSubmissions: new Map<string, Promise<PageLoadResult>>(),
+  roster: new Map<string, Promise<RosterPageLoadResult>>(),
+  catalogs: new Map<string, Promise<void>>(),
+  adminPages: new Map<string, Promise<PageLoadResult>>()
+};
+
+function coalesceInFlight<T>(
+  requests: Map<string, Promise<T>>,
+  key: string,
+  load: () => Promise<T>
+): Promise<T> {
+  const existing = requests.get(key);
+  if (existing) return existing;
+
+  let request: Promise<T>;
+  request = load().finally(() => {
+    if (requests.get(key) === request) requests.delete(key);
+  });
+  requests.set(key, request);
+  return request;
+}
+
 function triggerChange() {
   if (onChangeCallback) onChangeCallback();
 }
@@ -114,25 +141,6 @@ function saveCatalogCache(cache: { events: EventItem[]; officers: Officer[] }): 
   setSessionCache('catalogs', cache);
 }
 
-async function getApprovedPointsForMember(member: Member): Promise<number> {
-  const memberFilters = member.studentId
-    ? or(
-      where('studentEmail', '==', member.email.toLowerCase()),
-      where('studentId', '==', member.studentId)
-    )
-    : where('studentEmail', '==', member.email.toLowerCase());
-  const result = await trackedGetAggregate(query(
-    collection(db, 'submissions'),
-    and(memberFilters, where('status', '==', 'Approved')),
-  ), { totalPoints: sum('points') }, {
-    file: 'storage.ts',
-    functionName: 'getApprovedPointsForMember',
-    collection: 'submissions',
-    maximum: 1
-  });
-  return Number(result.data().totalPoints || 0);
-}
-
 export class BetaStorage {
   public static setOnChange(cb: () => void) {
     onChangeCallback = cb;
@@ -174,7 +182,15 @@ export class BetaStorage {
     }
   }
 
-  public static async loadSessionData(session: AuthSession, force = false): Promise<void> {
+  public static loadSessionData(session: AuthSession, force = false): Promise<void> {
+    return coalesceInFlight(
+      inFlightReads.studentData,
+      session.memberId || session.email,
+      () => this.loadSessionDataOnce(session, force)
+    );
+  }
+
+  private static async loadSessionDataOnce(session: AuthSession, force: boolean): Promise<void> {
     await this.initialize(force);
     if (session.isOfficer) return;
 
@@ -266,7 +282,15 @@ export class BetaStorage {
     triggerChange();
   }
 
-  public static async loadOfficerPendingSubmissions(force = false): Promise<{ hasMore: boolean; loaded: number }> {
+  public static loadOfficerPendingSubmissions(force = false): Promise<PageLoadResult> {
+    return coalesceInFlight(
+      inFlightReads.pendingSubmissions,
+      'pending',
+      () => this.loadOfficerPendingSubmissionsOnce(force)
+    );
+  }
+
+  private static async loadOfficerPendingSubmissionsOnce(force: boolean): Promise<PageLoadResult> {
     if (force) {
       localSubmissions = localSubmissions.filter(submission => submission.status !== 'Pending');
       pendingSubmissionCursor = null;
@@ -311,7 +335,15 @@ export class BetaStorage {
     return { hasMore: pendingSubmissionsHaveMore, loaded: snapshot.size };
   }
 
-  public static async loadOfficerRosterPage(force = false): Promise<{ members: Member[]; hasMore: boolean }> {
+  public static loadOfficerRosterPage(force = false): Promise<RosterPageLoadResult> {
+    return coalesceInFlight(
+      inFlightReads.roster,
+      'roster',
+      () => this.loadOfficerRosterPageOnce(force)
+    );
+  }
+
+  private static async loadOfficerRosterPageOnce(force: boolean): Promise<RosterPageLoadResult> {
     if (force) {
       localMembers = [];
       officerRosterCursor = null;
@@ -358,7 +390,15 @@ export class BetaStorage {
     return { members: pageMembers, hasMore: officerRosterHasMore };
   }
 
-  public static async loadOfficerCatalogs(force = false): Promise<void> {
+  public static loadOfficerCatalogs(force = false): Promise<void> {
+    return coalesceInFlight(
+      inFlightReads.catalogs,
+      'catalogs',
+      () => this.loadOfficerCatalogsOnce(force)
+    );
+  }
+
+  private static async loadOfficerCatalogsOnce(force: boolean): Promise<void> {
     const cached = force ? null : getSessionCache<{ events: EventItem[]; officers: Officer[] }>('catalogs');
     if (cached) {
       localEvents = cached.events;
@@ -397,7 +437,18 @@ export class BetaStorage {
   public static async loadOfficerAdminPage(
     collectionName: 'deletedMembers' | 'auditLogs' | 'meetingPointAwards' | 'oldTranscriptEntries',
     force = false
-  ): Promise<{ hasMore: boolean; loaded: number }> {
+  ): Promise<PageLoadResult> {
+    return coalesceInFlight(
+      inFlightReads.adminPages,
+      collectionName,
+      () => this.loadOfficerAdminPageOnce(collectionName, force)
+    );
+  }
+
+  private static async loadOfficerAdminPageOnce(
+    collectionName: 'deletedMembers' | 'auditLogs' | 'meetingPointAwards' | 'oldTranscriptEntries',
+    force: boolean
+  ): Promise<PageLoadResult> {
     const target = collectionName === 'deletedMembers'
       ? localDeletedMembers
       : collectionName === 'auditLogs'
@@ -538,8 +589,11 @@ export class BetaStorage {
     setSessionReadBudgetRole(isOfficer);
     const nextMemberScope = isOfficer ? 'officer' : session ? `member:${session.memberId}` : null;
     if (nextMemberScope !== memberScope) {
+      const signedInMember = !isOfficer && session
+        ? localMembers.find(profile => profile.id === session.memberId)
+        : undefined;
       memberScope = nextMemberScope;
-      localMembers = [];
+      localMembers = signedInMember ? [signedInMember] : [];
       officerRosterCursor = null;
       officerRosterHasMore = true;
       pendingSubmissionCursor = null;
@@ -832,7 +886,7 @@ export class BetaStorage {
     const member = this.getMemberById(memberId);
     if (!member) return { success: false, error: 'Member not found.' };
     if (!Number.isFinite(desiredTotal) || desiredTotal < 0) return { success: false, error: 'Enter a valid non-negative point total.' };
-    const earnedPoints = await getApprovedPointsForMember(member);
+    const earnedPoints = (Number(member.totalPoints) || 0) - (Number(member.manualPointAdjustment) || 0);
     const adjustment = Math.round((desiredTotal - earnedPoints) * 10) / 10;
     await setDoc(doc(db, 'members', member.id), {
       totalPoints: Math.round(desiredTotal * 10) / 10,
@@ -1038,39 +1092,199 @@ export class BetaStorage {
     return { success: true };
   }
 
-  public static approveSubmission(subId: string, customPoints?: number, notes?: string, activityType?: Submission['activityType']): { success: boolean; actualPoints: number; capMsg?: string; error?: string } {
+  private static async findMemberForSubmission(submission: Submission): Promise<Member | null> {
+    const matchesLocal = localMembers.filter(member =>
+      (submission.studentId && member.studentId === submission.studentId)
+      || member.email.toLowerCase() === submission.studentEmail.toLowerCase()
+    );
+    if (matchesLocal.length === 1) return matchesLocal[0];
+    if (matchesLocal.length > 1) return null;
+
+    const filters = [];
+    if (submission.studentId) filters.push(where('studentId', '==', submission.studentId));
+    if (submission.studentEmail) filters.push(where('email', '==', submission.studentEmail.toLowerCase()));
+    if (filters.length === 0) return null;
+
+    const memberQuery = query(
+      collection(db, 'members'),
+      filters.length === 1 ? filters[0] : or(...filters),
+      limit(2)
+    );
+    const snapshot = await trackedGetDocs(memberQuery, {
+      file: 'storage.ts',
+      functionName: 'findMemberForSubmission',
+      collection: 'members',
+      maximum: 2
+    });
+    if (snapshot.size !== 1) return null;
+
+    const document = snapshot.docs[0];
+    const member = { ...document.data(), id: document.id } as Member;
+    localMembers = [...localMembers.filter(existing => existing.id !== member.id), member];
+    return member;
+  }
+
+  public static async approveSubmission(subId: string, customPoints?: number, notes?: string, activityType?: Submission['activityType']): Promise<{ success: boolean; actualPoints: number; capMsg?: string; error?: string }> {
     const sub = localSubmissions.find(s => s.id === subId);
     if (!sub) return { success: false, actualPoints: 0, error: 'Not found' };
+    if (sub.status !== 'Pending') return { success: false, actualPoints: 0, error: 'This submission is no longer pending.' };
     const approvedActivityType = activityType || resolveServiceActivityType(sub, localEvents);
     if (sub.hours > 0 && !approvedActivityType) return { success: false, actualPoints: 0, error: 'Choose Beta-specific or Non-Beta before approving this unlisted service category.' };
-    const member = sub.studentId ? this.getMemberByStudentId(sub.studentId) : this.getMemberByEmail(sub.studentEmail);
-    const requested = typeof customPoints === 'number' && !isNaN(customPoints) ? customPoints : sub.points;
-    const currentPoints = member ? member.totalPoints : 0;
-    const cap = localConfig.pointCap;
-    const actual = Math.min(requested, Math.max(0, cap - currentPoints));
-    
-    const updatedSub = { ...sub, activityType: approvedActivityType, points: actual, status: 'Approved' as SubmissionStatus };
-    if (notes) updatedSub.officerNotes = notes;
-    setDoc(doc(db, 'submissions', subId), updatedSub);
+    let member: Member | null;
+    try {
+      member = await this.findMemberForSubmission(sub);
+    } catch (error) {
+      reportFirestoreError('Could not find the student profile for approval', error);
+      return { success: false, actualPoints: 0, error: 'Could not verify the student profile. No points were changed.' };
+    }
+    if (!member) return { success: false, actualPoints: 0, error: 'The student profile could not be found uniquely. No points were changed.' };
+
+    const submissionRef = doc(db, 'submissions', subId);
+    const memberRef = doc(db, 'members', member.id);
+    const requested = typeof customPoints === 'number' && Number.isFinite(customPoints)
+      ? Math.max(0, customPoints)
+      : Math.max(0, Number(sub.points) || 0);
+    let updatedSub: Submission;
+    let newTotal: number;
+    let actual: number;
+    try {
+      const result = await runTransaction(db, async transaction => {
+        const submissionSnapshot = await trackedTransactionGet(transaction, submissionRef, {
+          file: 'storage.ts',
+          functionName: 'approveSubmission',
+          collection: 'submissions',
+          maximum: 1
+        });
+        if (!submissionSnapshot.exists()) return { error: 'This submission no longer exists.' };
+        const currentSubmission = submissionSnapshot.data() as Submission;
+        if (currentSubmission.status !== 'Pending') return { error: 'This submission is no longer pending.' };
+
+        const memberSnapshot = await trackedTransactionGet(transaction, memberRef, {
+          file: 'storage.ts',
+          functionName: 'approveSubmission',
+          collection: 'members',
+          maximum: 1
+        });
+        if (!memberSnapshot.exists()) return { error: 'The student profile no longer exists.' };
+
+        const currentMember = memberSnapshot.data() as Member;
+        const currentPoints = Number(currentMember.totalPoints) || 0;
+        const pointsAwarded = Math.min(requested, Math.max(0, localConfig.pointCap - currentPoints));
+        const nextSubmission: Submission = {
+          ...currentSubmission,
+          ...(approvedActivityType ? { activityType: approvedActivityType } : {}),
+          points: pointsAwarded,
+          status: 'Approved',
+          ...(notes ? { officerNotes: notes } : {})
+        };
+        const nextTotal = Math.round((currentPoints + pointsAwarded) * 10) / 10;
+
+        transaction.set(submissionRef, nextSubmission);
+        if (pointsAwarded > 0) transaction.update(memberRef, { totalPoints: increment(pointsAwarded) });
+        return { nextSubmission, nextTotal, pointsAwarded };
+      });
+      if ('error' in result) return { success: false, actualPoints: 0, error: result.error };
+      updatedSub = result.nextSubmission;
+      newTotal = result.nextTotal;
+      actual = result.pointsAwarded;
+    } catch (error) {
+      reportFirestoreError('Could not approve the submission', error);
+      return { success: false, actualPoints: 0, error: 'The submission could not be approved. No points were changed.' };
+    }
+
+    localMembers = localMembers.map(existing => existing.id === member.id
+      ? { ...existing, totalPoints: newTotal }
+      : existing);
+    if (actual > 0) {
+      clearSessionCachePrefix('officer-roster-');
+      clearSessionCache(`student-dashboard-${member.id}`);
+    }
     upsertLocalSubmission(updatedSub);
+    triggerChange();
     this.log('Submission approved', sub.studentName, `${sub.category}: ${actual.toFixed(1)} points${notes ? `; ${notes}` : ''}`);
-    
-    // Recalculate member points asynchronously (after a short delay to let sub save)
-    setTimeout(() => this.recalculateMemberPoints(sub.studentId || sub.studentEmail), 500);
 
     const capMsg = requested > actual ? ` (Capped at ${actual.toFixed(1)} due to cap)` : '';
     return { success: true, actualPoints: actual, capMsg };
   }
 
-  public static rejectSubmission(subId: string, notes?: string): { success: boolean; error?: string } {
+  public static async rejectSubmission(subId: string, notes?: string): Promise<{ success: boolean; error?: string }> {
     const sub = localSubmissions.find(s => s.id === subId);
     if (!sub) return { success: false, error: 'Not found' };
-    const updated = { ...sub, status: 'Rejected' as SubmissionStatus };
-    if (notes) updated.officerNotes = notes;
-    setDoc(doc(db, 'submissions', subId), updated);
+    if (sub.status !== 'Pending' && sub.status !== 'Approved') {
+      return { success: false, error: 'This submission is already rejected.' };
+    }
+    let member: Member | null = null;
+    if (sub.status === 'Approved') {
+      try {
+        member = await this.findMemberForSubmission(sub);
+      } catch (error) {
+        reportFirestoreError('Could not find the student profile for rejection', error);
+        return { success: false, error: 'Could not verify the student profile. No points were changed.' };
+      }
+    }
+    if (sub.status === 'Approved' && !member) {
+      return { success: false, error: 'The student profile could not be found uniquely. No points were changed.' };
+    }
+
+    const submissionRef = doc(db, 'submissions', subId);
+    let updated: Submission;
+    let newTotal: number | null = null;
+    try {
+      const result = await runTransaction(db, async transaction => {
+        const submissionSnapshot = await trackedTransactionGet(transaction, submissionRef, {
+          file: 'storage.ts',
+          functionName: 'rejectSubmission',
+          collection: 'submissions',
+          maximum: 1
+        });
+        if (!submissionSnapshot.exists()) return { error: 'This submission no longer exists.' };
+        const currentSubmission = submissionSnapshot.data() as Submission;
+        if (currentSubmission.status !== sub.status) return { error: 'This submission changed. Refresh and try again.' };
+        if (currentSubmission.status !== 'Pending' && currentSubmission.status !== 'Approved') {
+          return { error: 'This submission is already rejected.' };
+        }
+
+        let nextTotal: number | null = null;
+        if (currentSubmission.status === 'Approved' && member) {
+          const memberRef = doc(db, 'members', member.id);
+          const memberSnapshot = await trackedTransactionGet(transaction, memberRef, {
+            file: 'storage.ts',
+            functionName: 'rejectSubmission',
+            collection: 'members',
+            maximum: 1
+          });
+          if (!memberSnapshot.exists()) return { error: 'The student profile no longer exists.' };
+          const currentTotal = Number((memberSnapshot.data() as Member).totalPoints) || 0;
+          nextTotal = Math.max(0, Math.round((currentTotal - currentSubmission.points) * 10) / 10);
+          transaction.update(memberRef, { totalPoints: nextTotal });
+        }
+
+        const nextSubmission: Submission = {
+          ...currentSubmission,
+          status: 'Rejected',
+          ...(notes ? { officerNotes: notes } : {})
+        };
+        transaction.set(submissionRef, nextSubmission);
+        return { nextSubmission, nextTotal };
+      });
+      if ('error' in result) return { success: false, error: result.error };
+      updated = result.nextSubmission;
+      newTotal = result.nextTotal;
+    } catch (error) {
+      reportFirestoreError('Could not reject the submission', error);
+      return { success: false, error: 'The submission could not be rejected. No points were changed.' };
+    }
+
+    if (member && newTotal !== null) {
+      localMembers = localMembers.map(existing => existing.id === member.id
+        ? { ...existing, totalPoints: newTotal }
+        : existing);
+      clearSessionCachePrefix('officer-roster-');
+      clearSessionCache(`student-dashboard-${member.id}`);
+    }
     upsertLocalSubmission(updated);
+    triggerChange();
     this.log('Submission rejected', sub.studentName, `${sub.category}${notes ? `; ${notes}` : ''}`);
-    setTimeout(() => this.recalculateMemberPoints(sub.studentId || sub.studentEmail), 500);
     return { success: true };
   }
 
@@ -1087,8 +1301,18 @@ export class BetaStorage {
     };
     setDoc(doc(db, 'submissions', newSub.id), newSub);
     upsertLocalSubmission(newSub);
+    if (actual > 0) {
+      const newTotal = Math.round(((Number(member.totalPoints) || 0) + actual) * 10) / 10;
+      localMembers = localMembers.map(existing => existing.id === member.id
+        ? { ...existing, totalPoints: newTotal }
+        : existing);
+      clearSessionCachePrefix('officer-roster-');
+      clearSessionCache(`student-dashboard-${member.id}`);
+      setDoc(doc(db, 'members', member.id), { totalPoints: increment(actual) }, { merge: true })
+        .catch(error => reportFirestoreError('Could not update member points after bonus award', error));
+      triggerChange();
+    }
     this.log('Bonus awarded', member.name, `${actual.toFixed(1)} points: ${reason}`);
-    setTimeout(() => this.recalculateMemberPoints(member.studentId || member.email), 500);
     return { success: true, actualPoints: actual };
   }
 
@@ -1100,33 +1324,16 @@ export class BetaStorage {
     const result = await saveOfficerPointEntry(db, member, category, points, notes);
     if (!result.success || !result.submission) return { success: false, error: result.error };
     upsertLocalSubmission(result.submission);
+    const newTotal = Math.round(((Number(member.totalPoints) || 0) + result.submission.points) * 10) / 10;
+    await setDoc(doc(db, 'members', member.id), { totalPoints: newTotal }, { merge: true });
+    localMembers = localMembers.map(existing => existing.id === member.id
+      ? { ...existing, totalPoints: newTotal }
+      : existing);
+    clearSessionCachePrefix('officer-roster-');
+    clearSessionCache(`student-dashboard-${member.id}`);
+    triggerChange();
     this.log('Officer points added', member.name, `${result.submission.category}: ${result.submission.points.toFixed(1)} points.`);
-    setTimeout(() => this.recalculateMemberPoints(member.studentId || member.email), 500);
     return { success: true };
-  }
-
-  public static async recalculateMemberPoints(studentIdOrEmail: string): Promise<number> {
-    const norm = studentIdOrEmail.toLowerCase().trim();
-    const idMatches = localMembers.filter(m => (m.studentId || '').toLowerCase().trim() === norm);
-    const member = idMatches.length > 0
-      ? (idMatches.length === 1 ? idMatches[0] : undefined)
-      : localMembers.find(m => m.email.toLowerCase().trim() === norm);
-    if (!member) return 0;
-    
-    try {
-      const earnedPoints = await getApprovedPointsForMember(member);
-      const total = earnedPoints + (Number(member.manualPointAdjustment) || 0);
-      const rounded = Math.round(total * 10) / 10;
-      await setDoc(doc(db, 'members', member.id), { totalPoints: rounded }, { merge: true });
-      localMembers = localMembers.map(existing => existing.id === member.id ? { ...existing, totalPoints: rounded } : existing);
-      clearSessionCachePrefix('officer-roster-');
-      clearSessionCache(`student-dashboard-${member.id}`);
-      triggerChange();
-      return rounded;
-    } catch (error) {
-      console.error(`Could not recalculate points for ${member.id}:`, error);
-      return 0;
-    }
   }
 
   public static async importOldTranscriptEntries(rawText: string, defaultSourceYear?: string): Promise<{ success: boolean; saved: number; review: number; duplicate: number; skipped: number; error?: string }> {
@@ -1205,6 +1412,10 @@ export class BetaStorage {
     if (plan.approvals.length === 0) {
       return { success: true, count: 0, skipped: plan.skipped, capped: plan.capped };
     }
+    const updatedMemberTotals = new Map(localMembers.map(member => [member.id, Number(member.totalPoints) || 0]));
+    plan.approvals.forEach(approval => {
+      updatedMemberTotals.set(approval.memberId, (updatedMemberTotals.get(approval.memberId) || 0) + approval.points);
+    });
     const batch = writeBatch(db);
     plan.approvals.forEach(approval => {
       batch.update(doc(db, 'submissions', approval.submissionId), {
@@ -1212,6 +1423,15 @@ export class BetaStorage {
         points: approval.points,
         ...(approval.activityType ? { activityType: approval.activityType } : {})
       });
+    });
+    const changedMemberIds = new Set(plan.approvals.map(approval => approval.memberId));
+    changedMemberIds.forEach(memberId => {
+      const totalPoints = updatedMemberTotals.get(memberId);
+      if (totalPoints !== undefined) {
+        batch.update(doc(db, 'members', memberId), {
+          totalPoints: Math.round(totalPoints * 10) / 10
+        });
+      }
     });
     try {
       await batch.commit();
@@ -1226,11 +1446,14 @@ export class BetaStorage {
           });
         }
       });
-      const affectedMembers = new Set(plan.approvals.map(approval => approval.memberId));
-      affectedMembers.forEach(memberId => {
-        const member = this.getMemberById(memberId);
-        if (member) this.recalculateMemberPoints(member.studentId || member.email);
+      localMembers = localMembers.map(member => changedMemberIds.has(member.id)
+        ? { ...member, totalPoints: Math.round((updatedMemberTotals.get(member.id) || 0) * 10) / 10 }
+        : member);
+      changedMemberIds.forEach(memberId => {
+        clearSessionCache(`student-dashboard-${memberId}`);
       });
+      clearSessionCachePrefix('officer-roster-');
+      triggerChange();
       this.log('Bulk approval', `${plan.approvals.length} submissions`, `${plan.skipped} unclassified or unmatched submissions left pending; ${plan.capped} approvals reduced to remain within the point cap.`);
       return { success: true, count: plan.approvals.length, skipped: plan.skipped, capped: plan.capped };
     } catch {

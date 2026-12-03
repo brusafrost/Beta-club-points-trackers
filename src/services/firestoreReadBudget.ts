@@ -1,13 +1,10 @@
 import {
   getDoc,
   getDocs,
-  getAggregateFromServer,
   type DocumentReference,
   type DocumentSnapshot,
-  type AggregateSpec,
   type Query,
   type QuerySnapshot,
-  type AggregateQuerySnapshot,
   type Transaction
 } from 'firebase/firestore';
 
@@ -88,19 +85,17 @@ function currentReadLimit(): number {
   return budget.isOfficer ? OFFICER_SESSION_READ_LIMIT : STUDENT_SESSION_READ_LIMIT;
 }
 
-function traceRead(trace: ReadTrace, returned: number, cache: 'app' | 'firestore-cache' | 'server-response', chargedEstimate = Math.max(1, returned)): void {
+function traceRead(trace: ReadTrace, docsRead: number, cache: 'app' | 'firestore-cache' | 'server-response', budgetUnits = Math.max(1, docsRead)): void {
   const env = (import.meta as ImportMeta & { env?: { DEV?: boolean; MODE?: string } }).env;
   if (forceTrace || env?.DEV || env?.MODE === 'test') {
     console.info('[firestore-read]', JSON.stringify({
-      file: trace.file,
-      function: trace.functionName,
+      functionName: trace.functionName,
       collection: trace.collection,
+      documentsReturned: docsRead,
+      sessionReadBudgetUnits: budget.reads,
       requestedMaximum: trace.maximum,
-      documentsReturned: returned,
-      chargedReadEstimate: chargedEstimate,
-      cache,
-      sessionReads: budget.reads,
-      sessionLimit: currentReadLimit()
+      clientBudgetUnits: budgetUnits,
+      cache
     }));
   }
 }
@@ -176,22 +171,6 @@ export async function trackedTransactionGet<T = unknown>(
     return snapshot;
   } catch (error) {
     release(trace);
-    throw error;
-  }
-}
-
-export async function trackedGetAggregate<T = unknown, Spec extends AggregateSpec = AggregateSpec>(
-  ref: Query<T>,
-  aggregateSpec: Spec,
-  trace: ReadTrace
-): Promise<AggregateQuerySnapshot<Spec>> {
-  reserve({ ...trace, maximum: 1 });
-  try {
-    const snapshot = await getAggregateFromServer(ref, aggregateSpec);
-    settle({ ...trace, maximum: 1 }, 1);
-    return snapshot;
-  } catch (error) {
-    release({ ...trace, maximum: 1 });
     throw error;
   }
 }
