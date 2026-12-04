@@ -45,6 +45,14 @@ import {
 import { AllStudentsMatrix } from './AllStudentsMatrix';
 import { MemberRoster } from './MemberRoster';
 
+function describeOfficerReadError(error: unknown): string {
+  const code = error && typeof error === 'object' && 'code' in error
+    ? String(error.code)
+    : '';
+  const message = error instanceof Error ? error.message : 'Could not load officer records.';
+  return code ? `Firestore error (${code}): ${message}` : message;
+}
+
 interface OfficerDashboardProps {
   members: Member[];
   submissions: Submission[];
@@ -158,14 +166,31 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     || (activeTab === 'inbox' && inboxFilter !== 'pending');
 
   const [readError, setReadError] = useState<string | null>(null);
+  const [isInitialDashboardLoading, setIsInitialDashboardLoading] = useState(true);
   const runReadAction = async (action: () => Promise<unknown>) => {
     setReadError(null);
     try {
       await action();
     } catch (error) {
-      setReadError(error instanceof Error ? error.message : 'Could not load records. Please try again.');
+      setReadError(describeOfficerReadError(error));
     }
   };
+
+  useEffect(() => {
+    let active = true;
+    setIsInitialDashboardLoading(true);
+    setReadError(null);
+    void Promise.all([onLoadOfficerPending(), onLoadOfficerRosterPage()])
+      .catch(error => {
+        if (active) setReadError(describeOfficerReadError(error));
+      })
+      .finally(() => {
+        if (active) setIsInitialDashboardLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [onLoadOfficerPending, onLoadOfficerRosterPage]);
 
   const meetingPointPreview = useMemo(() => {
     const membersByStudentId = new Map<string, Member[]>();
@@ -946,6 +971,9 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
             Load recent meeting awards
           </button>
         </div>
+      )}
+      {activeTab === 'inbox' && isInitialDashboardLoading && (
+        <p role="status" className="text-center text-xs text-zinc-500">Loading pending approvals and the first roster page…</p>
       )}
       {readError && (
         <div role="alert" className="flex flex-col items-center gap-2 text-center text-xs text-red-700">

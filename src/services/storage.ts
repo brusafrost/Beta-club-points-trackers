@@ -141,6 +141,14 @@ function reportFirestoreError(operation: string, error: unknown): void {
   onStorageErrorCallback?.(message);
 }
 
+function describeOperationError(error: unknown): string {
+  const code = error && typeof error === 'object' && 'code' in error
+    ? String(error.code)
+    : '';
+  const message = error instanceof Error ? error.message : String(error);
+  return code ? `Firestore error (${code}): ${message}` : message;
+}
+
 function upsertLocalSubmission(submission: Submission): void {
   const member = localMembers.find(profile => profile.studentId === submission.studentId
     || profile.email.toLowerCase() === submission.studentEmail.toLowerCase());
@@ -951,15 +959,19 @@ export class BetaStorage {
           collection: 'members',
           maximum: 1
         });
-        if (existingMember.exists()) return false;
-        await syncPublicDirectoryMembers(db, transaction, [], [newMember]);
+        if (existingMember.exists()) return { created: false, directorySynced: false };
+        const directorySynced = await syncPublicDirectoryMembers(db, transaction, [], [newMember]);
         transaction.set(memberRef, newMember);
-        return true;
+        return { created: true, directorySynced };
       });
-      if (!created) return { success: false, error: 'An account already exists for this student ID. Please sign in or ask an officer to help.' };
+      if (!created.created) return { success: false, error: 'An account already exists for this student ID. Please sign in or ask an officer to help.' };
+      if (!created.directorySynced) {
+        onStorageErrorCallback?.('The public roster is not initialized yet. Your account was created, but the student directory will be available after an officer completes the guarded roster rebuild.');
+      }
     } catch (error) {
-      console.error('Could not register the student profile:', error);
-      return { success: false, error: 'Could not verify or create the account. Please try again.' };
+      const details = describeOperationError(error);
+      console.error('Could not register the student profile:', details);
+      return { success: false, error: `Registration failed: ${details}` };
     }
 
     // Immediately log in the student

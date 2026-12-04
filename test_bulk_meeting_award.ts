@@ -64,6 +64,7 @@ const migrationMarkerRef = doc(database, 'appMigrations', migrationId);
 const meetingKey = meetingName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
 const memberRefs = [doc(database, 'members', firstMember.id), doc(database, 'members', secondMember.id)];
 const publicDirectoryOtherRef = doc(database, 'publicDirectory', 'grade-other');
+const publicDirectoryMetadataRef = doc(database, 'publicDirectory', '_metadata');
 const firstReceiptRef = doc(database, 'meetingPointAwards', `${meetingKey}-${encodeURIComponent(firstMember.id)}`);
 const secondReceiptRef = doc(database, 'meetingPointAwards', `${meetingKey}-${encodeURIComponent(secondMember.id)}`);
 const legacyMeetingName = `Legacy Emulator Meeting ${Date.now()}`;
@@ -164,6 +165,11 @@ async function run(): Promise<void> {
     await Promise.all([
       setDoc(memberRefs[0], firstMember),
       setDoc(memberRefs[1], secondMember),
+      setDoc(publicDirectoryMetadataRef, {
+        version: PUBLIC_DIRECTORY_VERSION,
+        rebuildId: 'bulk-award-test',
+        memberCount: 2
+      }),
       setDoc(publicDirectoryOtherRef, {
         version: PUBLIC_DIRECTORY_VERSION,
         rebuildId: 'bulk-award-test',
@@ -329,7 +335,7 @@ async function run(): Promise<void> {
       .filter(snapshot => [meetingName, legacyMeetingName, bulkEntryEventName, preservedEvent.name].includes(snapshot.data().name))
       .map(snapshot => snapshot.ref);
     const testSubmissionRefs = bulkEntryId ? [doc(database, 'submissions', bulkEntryId)] : [];
-    await Promise.all([...memberRefs, publicDirectoryOtherRef, ...categorySubmissionRefs, ...testSubmissionRefs, legacyEntryRef, legacyStudentSubmissionRef, ...legacyEventRefs, migrationMarkerRef, ...meetingEvents, ...meetingAudits, firstReceiptRef, secondReceiptRef, legacyReceiptRef].map(reference => deleteDoc(reference).catch(() => undefined)));
+    await Promise.all([...memberRefs, publicDirectoryOtherRef, publicDirectoryMetadataRef, ...categorySubmissionRefs, ...testSubmissionRefs, legacyEntryRef, legacyStudentSubmissionRef, ...legacyEventRefs, migrationMarkerRef, ...meetingEvents, ...meetingAudits, firstReceiptRef, secondReceiptRef, legacyReceiptRef].map(reference => deleteDoc(reference).catch(() => undefined)));
     await terminate(database);
   }
 }

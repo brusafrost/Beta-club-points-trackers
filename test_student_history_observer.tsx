@@ -1,6 +1,8 @@
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { StudentDashboard } from './src/components/StudentDashboard';
+import { OfficerDashboard } from './src/components/OfficerDashboard';
+import { ToastProvider } from './src/context/ToastContext';
 import type { Submission } from './src/types';
 import './src/index.css';
 
@@ -9,6 +11,10 @@ declare global {
     __historyObserverTest?: {
       getRequestCount: () => number;
       getRequestScrollPositions: () => number[];
+    };
+    __officerDashboardTest?: {
+      getPendingRequests: () => number;
+      getRosterRequests: () => number;
     };
   }
 }
@@ -108,4 +114,56 @@ function StudentHistoryObserverFixture(): React.JSX.Element {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<StudentHistoryObserverFixture />);
+function OfficerDashboardInitialLoadFixture(): React.JSX.Element {
+  const [pendingRequests, setPendingRequests] = useState(0);
+  const [rosterRequests, setRosterRequests] = useState(0);
+  const mode = new URLSearchParams(window.location.search).get('mode');
+  window.__officerDashboardTest = {
+    getPendingRequests: () => pendingRequests,
+    getRosterRequests: () => rosterRequests
+  };
+  const delayedResult = useCallback((): Promise<void> => new Promise((resolve, reject) => {
+    window.setTimeout(() => {
+      if (mode === 'error') {
+        reject(Object.assign(new Error('The test database is unavailable.'), { code: 'unavailable' }));
+        return;
+      }
+      resolve();
+    }, 250);
+  }), [mode]);
+  const loadPending = useCallback(async (): Promise<{ hasMore: boolean; loaded: number }> => {
+    setPendingRequests(count => count + 1);
+    await delayedResult();
+    return { hasMore: false, loaded: 0 };
+  }, [delayedResult]);
+  const loadRoster = useCallback(async (): Promise<{ members: []; hasMore: boolean }> => {
+    setRosterRequests(count => count + 1);
+    await delayedResult();
+    return { members: [], hasMore: false };
+  }, [delayedResult]);
+  return (
+    <ToastProvider>
+      <OfficerDashboard
+        members={[]}
+        submissions={[]}
+        meetingPointAwards={[]}
+        events={[]}
+        officers={[]}
+        config={{ pointCap: 40, hoursRate: 1, betaHoursTarget: 5, nonBetaHoursTarget: 35, officerCode: '', clubName: 'Test Club', academicYear: '2026-2027', schoolName: 'Test School' }}
+        onRefresh={() => undefined}
+        onViewProof={() => undefined}
+        onLoadOfficerHistory={async () => ({ hasMore: false, loaded: 0 })}
+        onLoadOfficerPending={loadPending}
+        onLoadOfficerRosterPage={loadRoster}
+        onLoadOfficerCatalogs={async () => undefined}
+        onLoadOfficerAdminPage={async () => ({ hasMore: false, loaded: 0 })}
+      />
+    </ToastProvider>
+  );
+}
+
+if (new URLSearchParams(window.location.search).get('view') === 'officer') {
+  createRoot(document.getElementById('root')!).render(<OfficerDashboardInitialLoadFixture />);
+} else {
+  createRoot(document.getElementById('root')!).render(<StudentHistoryObserverFixture />);
+}

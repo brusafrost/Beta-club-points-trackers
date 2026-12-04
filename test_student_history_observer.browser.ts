@@ -11,6 +11,10 @@ interface ObserverTestState {
 declare global {
   interface Window {
     __historyObserverTest?: ObserverTestState;
+    __officerDashboardTest?: {
+      getPendingRequests: () => number;
+      getRosterRequests: () => number;
+    };
   }
 }
 
@@ -66,7 +70,29 @@ async function run(): Promise<void> {
     }
     assert.equal(await getRequestCount(errorPage), 1, 'a failed page request must not retry automatically');
     assert.equal(await errorPage.getByRole('button', { name: /load more|load older/i }).count(), 0);
+
+    const officerPage = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    await officerPage.goto('http://127.0.0.1:4179/test_student_history_observer.html?view=officer&mode=success');
+    await officerPage.getByRole('status').waitFor();
+    await officerPage.getByRole('status').waitFor({ state: 'hidden' });
+    const successfulOfficerLoads = await officerPage.evaluate(() => ({
+      pending: window.__officerDashboardTest?.getPendingRequests() ?? 0,
+      roster: window.__officerDashboardTest?.getRosterRequests() ?? 0
+    }));
+    assert.deepEqual(successfulOfficerLoads, { pending: 1, roster: 1 }, 'officer dashboard should automatically load one bounded pending page and roster page');
+
+    const officerErrorPage = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+    await officerErrorPage.goto('http://127.0.0.1:4179/test_student_history_observer.html?view=officer&mode=error');
+    await officerErrorPage.getByRole('status').waitFor({ state: 'hidden' });
+    await officerErrorPage.getByRole('alert').getByText(/Firestore error \(unavailable\).*test database is unavailable/i).waitFor();
+    await officerErrorPage.waitForTimeout(500);
+    const failedOfficerLoads = await officerErrorPage.evaluate(() => ({
+      pending: window.__officerDashboardTest?.getPendingRequests() ?? 0,
+      roster: window.__officerDashboardTest?.getRosterRequests() ?? 0
+    }));
+    assert.deepEqual(failedOfficerLoads, { pending: 1, roster: 1 }, 'officer load failures should be surfaced without automatic retries');
     console.log('Student history browser test passed: IntersectionObserver pagination on scroll, append/deduplication, no load button, completion stop, and no retry loop after errors.');
+    console.log('Officer dashboard browser test passed: initial bounded pages load automatically, loading resolves, and failures show the Firebase code without retrying.');
   } finally {
     await browser?.close();
     await server.close();

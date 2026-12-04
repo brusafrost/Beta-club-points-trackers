@@ -42,6 +42,9 @@ Object.defineProperty(globalThis, 'sessionStorage', {
 
 const studentId = `8${Date.now().toString().slice(-9)}`;
 const accountRef = doc(db, 'members', studentId);
+const missingDirectoryStudentId = `7${Date.now().toString().slice(-9)}`;
+const missingDirectoryAccountRef = doc(db, 'members', missingDirectoryStudentId);
+const directoryMetadataRef = doc(db, 'publicDirectory', '_metadata');
 const legacyDuplicateRef = doc(db, 'members', `${studentId}-legacy`);
 const ownSubmissionRef = doc(db, 'submissions', `scope-own-${studentId}`);
 const ownApprovedSubmissionRef = doc(db, 'submissions', `scope-approved-own-${studentId}`);
@@ -61,6 +64,29 @@ const pendingSubmissionRefs = Array.from({ length: 30 }, (_, index) =>
 
 async function run(): Promise<void> {
   try {
+    const storageWarnings: string[] = [];
+    BetaStorage.setOnStorageError(message => storageWarnings.push(message));
+    const registrationWithoutDirectory = await BetaStorage.registerMember(
+      'Directory',
+      'Unavailable',
+      missingDirectoryStudentId,
+      `directory-${missingDirectoryStudentId}@example.invalid`
+    );
+    assert.equal(registrationWithoutDirectory.success, true, 'registration should continue when the public directory has not been initialized');
+    assert.equal((await getDoc(missingDirectoryAccountRef)).exists(), true, 'registration should preserve the newly created member record');
+    assert.ok(storageWarnings.some(message => /roster is not initialized/i.test(message)), 'registration should clearly report the unavailable directory');
+    assert.equal((await getDoc(directoryMetadataRef)).exists(), false, 'registration must not fabricate or initialize a partial directory projection');
+    const pointUpdateWithoutDirectory = await BetaStorage.setMemberTotalPoints(missingDirectoryStudentId, 3);
+    assert.equal(pointUpdateWithoutDirectory.success, true, 'member point edits should not be blocked by an uninitialized optional directory projection');
+    assert.equal((await getDoc(missingDirectoryAccountRef)).data()?.totalPoints, 3, 'point edits must preserve the authoritative stored balance without a directory');
+    await deleteDoc(missingDirectoryAccountRef);
+    BetaStorage.clearSession();
+
+    await setDoc(directoryMetadataRef, {
+      version: PUBLIC_DIRECTORY_VERSION,
+      rebuildId: 'student-account-test',
+      memberCount: 0
+    });
     await Promise.all(PUBLIC_DIRECTORY_BUCKETS.map(bucket => setDoc(doc(db, 'publicDirectory', `grade-${bucket}`), {
       version: PUBLIC_DIRECTORY_VERSION,
       rebuildId: 'student-account-test',
@@ -83,6 +109,7 @@ async function run(): Promise<void> {
     assert.equal(registrationResults.filter(result => result.success).length, 1, 'concurrent registrations must create only one account');
     const expectedOriginalName = winningRegistrationIndex === 0 ? 'Test Student' : 'Second Attempt';
     assert.equal((await getDoc(accountRef)).exists(), true);
+    assert.equal((await getDoc(directoryMetadataRef)).data()?.memberCount, 1, 'registration should keep public-directory metadata synchronized');
 
     const duplicateRegistration = await BetaStorage.registerMember('Another', 'Attempt', studentId, '');
     assert.equal(duplicateRegistration.success, false, 'a duplicate ID must not create or overwrite a profile');
@@ -169,11 +196,14 @@ async function run(): Promise<void> {
     await setDoc(accountRef, { totalPoints: 2, manualPointAdjustment: 0 }, { merge: true });
     const readsBeforePointEditing = getSessionReadBudget().used;
     assert.equal(await BetaStorage.updateMemberInline(studentId, 'totalPoints', 2), true);
-    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 2, 'inline point edits read the member and update one directory summary');
+    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 3, 'inline point edits read the member, projection metadata, and one directory summary');
     const adjustedPoints = await BetaStorage.setMemberTotalPoints(studentId, 5);
     assert.equal(adjustedPoints.success, true, 'manual point editing should update a member total');
-    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 4, 'editing the total should not run an aggregate submission query');
+    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 6, 'editing the total should not run an aggregate submission query');
     assert.equal(BetaStorage.getMemberById(studentId)?.manualPointAdjustment, 3, 'manual adjustments should preserve the existing earned-point portion');
+    const syncedDirectory = (await getDoc(doc(db, 'publicDirectory', 'grade-11'))).data();
+    assert.equal(syncedDirectory?.members.find((entry: { id: string }) => entry.id === studentId)?.totalPoints, 5, 'point changes should update the public roster projection');
+    assert.equal((await getDoc(directoryMetadataRef)).data()?.memberCount, 1, 'point changes must preserve the correct directory member count');
 
     await setDoc(approvalSubmissionRef, {
       id: approvalSubmissionRef.id,
@@ -275,11 +305,11 @@ async function run(): Promise<void> {
     const secondRosterPage = await BetaStorage.loadOfficerRosterPage();
     assert.equal(secondRosterPage.members.length, 25, 'officers should be able to load a full second roster page');
     assert.equal(secondRosterPage.hasMore, true);
-    assert.equal(getSessionReadBudget().used, 80, 'officer config, approvals, directory synchronization, and two roster pages should fit below 150 reads');
+    assert.equal(getSessionReadBudget().used, 81, 'officer config, approvals, directory metadata/synchronization, and two roster pages should fit below 150 reads');
 
     setFirestoreReadTraceForTests(false);
     const emptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));
-    for (let index = 0; index < 70; index++) {
+    for (let index = 0; index < 69; index++) {
       await trackedGetDocs(emptyReadQuery, {
         file: 'test_student_account.ts',
         functionName: 'officerBudgetCeilingTest',
@@ -411,7 +441,9 @@ async function run(): Promise<void> {
       ownApprovedSubmissionRef,
       approvalSubmissionRef,
       officerApprovalRef,
+      missingDirectoryAccountRef,
       otherSubmissionRef,
+      directoryMetadataRef,
       ...matrixMemberRefs,
       ...officerRosterRefs,
       ...pendingSubmissionRefs,

@@ -16,6 +16,7 @@ export interface RankedPublicDirectoryEntry extends PublicDirectoryEntry {
 export const PUBLIC_DIRECTORY_BUCKETS = ['9', '10', '11', '12', 'other'] as const;
 export const PUBLIC_DIRECTORY_VERSION = 1;
 const MAX_DIRECTORY_DOCUMENT_BYTES = 900_000;
+const DIRECTORY_METADATA_ID = '_metadata';
 
 export function getPublicDirectoryBucket(gradeLevel: number | undefined): typeof PUBLIC_DIRECTORY_BUCKETS[number] {
   return gradeLevel === 9 || gradeLevel === 10 || gradeLevel === 11 || gradeLevel === 12
@@ -63,7 +64,32 @@ export async function syncPublicDirectoryMembers(
   transaction: Transaction,
   removedMembers: Member[],
   addedMembers: Member[]
-): Promise<void> {
+): Promise<boolean> {
+  const metadataSnapshot = await trackedTransactionGet(
+    transaction,
+    doc(database, 'publicDirectory', DIRECTORY_METADATA_ID),
+    {
+      file: 'publicDirectory.ts',
+      functionName: 'syncPublicDirectoryMembers',
+      collection: 'publicDirectory',
+      maximum: 1
+    }
+  );
+  if (!metadataSnapshot.exists()) {
+    console.warn('Public directory projection is not initialized; member changes will continue, but the student directory remains unavailable until its guarded rebuild completes.');
+    return false;
+  }
+  const metadata = metadataSnapshot.data();
+  if (
+    metadata.version !== PUBLIC_DIRECTORY_VERSION
+    || typeof metadata.rebuildId !== 'string'
+    || !metadata.rebuildId
+    || !Number.isInteger(metadata.memberCount)
+    || metadata.memberCount < 0
+  ) {
+    throw new Error('Public roster projection metadata is malformed. Rebuild the projection before changing member records.');
+  }
+
   const touchedBuckets = new Set([
     ...removedMembers.map(member => getPublicDirectoryBucket(member.gradeLevel)),
     ...addedMembers.map(member => getPublicDirectoryBucket(member.gradeLevel))
@@ -86,6 +112,7 @@ export async function syncPublicDirectoryMembers(
   }));
 
   const removedIds = new Set(removedMembers.map(member => member.id));
+  let memberCountDelta = 0;
   for (const { bucket, snapshot, entries } of snapshots) {
     const updated = new Map(
       entries
@@ -97,8 +124,14 @@ export async function syncPublicDirectoryMembers(
       .forEach(member => updated.set(member.id, toPublicDirectoryEntry(member)));
     const sorted = [...updated.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
     assertPublicDirectoryDocumentSize(sorted);
+    memberCountDelta += sorted.length - entries.length;
     transaction.update(snapshot.ref, { members: sorted, updatedAt: new Date().toISOString() });
   }
+  transaction.update(metadataSnapshot.ref, {
+    memberCount: metadata.memberCount + memberCountDelta,
+    updatedAt: new Date().toISOString()
+  });
+  return true;
 }
 
 export function parsePublicDirectoryEntries(value: unknown): PublicDirectoryEntry[] {
