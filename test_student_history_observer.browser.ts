@@ -79,7 +79,14 @@ async function run(): Promise<void> {
       pending: window.__officerDashboardTest?.getPendingRequests() ?? 0,
       roster: window.__officerDashboardTest?.getRosterRequests() ?? 0
     }));
-    assert.deepEqual(successfulOfficerLoads, { pending: 1, roster: 1 }, 'officer dashboard should automatically load one bounded pending page and roster page');
+    assert.deepEqual(successfulOfficerLoads, { pending: 1, roster: 0 }, 'officer inbox should load pending records without eagerly reading the roster');
+    await officerPage.getByRole('button', { name: 'Roster Management' }).click();
+    await officerPage.waitForFunction(() => window.__officerDashboardTest?.getRosterRequests() === 1);
+    const rosterTabLoads = await officerPage.evaluate(() => ({
+      pending: window.__officerDashboardTest?.getPendingRequests() ?? 0,
+      roster: window.__officerDashboardTest?.getRosterRequests() ?? 0
+    }));
+    assert.deepEqual(rosterTabLoads, { pending: 1, roster: 1 }, 'the roster page should load when an officer opens roster management');
 
     const officerErrorPage = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     await officerErrorPage.goto('http://127.0.0.1:4179/test_student_history_observer.html?view=officer&mode=error');
@@ -90,9 +97,17 @@ async function run(): Promise<void> {
       pending: window.__officerDashboardTest?.getPendingRequests() ?? 0,
       roster: window.__officerDashboardTest?.getRosterRequests() ?? 0
     }));
-    assert.deepEqual(failedOfficerLoads, { pending: 1, roster: 1 }, 'officer load failures should be surfaced without automatic retries');
+    assert.deepEqual(failedOfficerLoads, { pending: 1, roster: 0 }, 'pending load failures should be surfaced without loading unrelated roster data');
+    await officerErrorPage.getByRole('button', { name: 'Roster Management' }).click();
+    await officerErrorPage.waitForFunction(() => window.__officerDashboardTest?.getRosterRequests() === 1);
+    await officerErrorPage.waitForTimeout(500);
+    const failedRosterLoads = await officerErrorPage.evaluate(() => ({
+      pending: window.__officerDashboardTest?.getPendingRequests() ?? 0,
+      roster: window.__officerDashboardTest?.getRosterRequests() ?? 0
+    }));
+    assert.deepEqual(failedRosterLoads, { pending: 1, roster: 1 }, 'roster errors should not trigger automatic retries');
     console.log('Student history browser test passed: IntersectionObserver pagination on scroll, append/deduplication, no load button, completion stop, and no retry loop after errors.');
-    console.log('Officer dashboard browser test passed: initial bounded pages load automatically, loading resolves, and failures show the Firebase code without retrying.');
+    console.log('Officer dashboard browser test passed: pending approvals load initially, roster reads are deferred until needed, and errors do not retry.');
   } finally {
     await browser?.close();
     await server.close();

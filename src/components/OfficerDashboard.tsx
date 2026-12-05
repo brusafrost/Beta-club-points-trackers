@@ -180,7 +180,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     let active = true;
     setIsInitialDashboardLoading(true);
     setReadError(null);
-    void Promise.all([onLoadOfficerPending(), onLoadOfficerRosterPage()])
+    void onLoadOfficerPending()
       .catch(error => {
         if (active) setReadError(describeOfficerReadError(error));
       })
@@ -190,7 +190,12 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     return () => {
       active = false;
     };
-  }, [onLoadOfficerPending, onLoadOfficerRosterPage]);
+  }, [onLoadOfficerPending]);
+
+  useEffect(() => {
+    if ((activeTab !== 'roster' && activeTab !== 'students') || members.length > 0) return;
+    void runReadAction(onLoadOfficerRosterPage);
+  }, [activeTab, members.length, onLoadOfficerRosterPage]);
 
   const meetingPointPreview = useMemo(() => {
     const membersByStudentId = new Map<string, Member[]>();
@@ -973,7 +978,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
         </div>
       )}
       {activeTab === 'inbox' && isInitialDashboardLoading && (
-        <p role="status" className="text-center text-xs text-zinc-500">Loading pending approvals and the first roster page…</p>
+        <p role="status" className="text-center text-xs text-zinc-500">Loading pending approvals…</p>
       )}
       {readError && (
         <div role="alert" className="flex flex-col items-center gap-2 text-center text-xs text-red-700">
