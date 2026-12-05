@@ -43,6 +43,10 @@ async function run(): Promise<void> {
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
     await page.goto('http://127.0.0.1:4179/test_student_history_observer.html?mode=success');
     await page.getByRole('button', { name: /My Submissions & Credit History/ }).click();
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    await page.waitForFunction(() => window.__historyObserverTest?.getRequestCount() === 1);
+    await page.waitForTimeout(300);
+    assert.equal(await getRequestCount(page), 1, 'a page appended while the sentinel remains visible must not immediately chain another read');
     await scrollUntil(page, async () => (await getRequestCount(page)) === 2);
 
     const recordHeadings = page.locator('h3').filter({ hasText: /^History record \d+$/ });

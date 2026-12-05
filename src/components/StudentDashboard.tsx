@@ -73,6 +73,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [inquiryPrefill, setInquiryPrefill] = useState<string>('');
   const historySentinelRef = useRef<HTMLDivElement | null>(null);
   const historyRequestActive = useRef(false);
+  const historyScrollYAtLastRequest = useRef<number | null>(null);
 
   const officers = BetaStorage.getOfficers();
   const officialEvents = events;
@@ -126,26 +127,29 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     const sentinel = historySentinelRef.current;
     const requestNextPage = () => {
       if (historyRequestActive.current || !historyHasMore || historyLoading || historyError) return;
+      const currentScrollY = window.scrollY;
+      const previousScrollY = historyScrollYAtLastRequest.current;
+      if (previousScrollY !== null && currentScrollY - previousScrollY < 300) return;
+      if (sentinel.getBoundingClientRect().top >= window.innerHeight + 800) return;
+      historyScrollYAtLastRequest.current = currentScrollY;
       historyRequestActive.current = true;
       void onLoadNextHistoryPage().finally(() => {
         historyRequestActive.current = false;
       });
     };
     const Observer = window.IntersectionObserver;
-    if (typeof Observer === 'function') {
-      const observer = new Observer(entries => {
+    const observer = typeof Observer === 'function'
+      ? new Observer(entries => {
         if (entries.some(entry => entry.isIntersecting)) requestNextPage();
-      }, { rootMargin: '800px 0px' });
-      observer.observe(sentinel);
-      return () => observer.disconnect();
-    }
-    const checkPosition = () => {
-      if (sentinel.getBoundingClientRect().top < window.innerHeight + 800) requestNextPage();
-    };
+      }, { rootMargin: '800px 0px' })
+      : null;
+    observer?.observe(sentinel);
+    const checkPosition = () => requestNextPage();
     window.addEventListener('scroll', checkPosition, { passive: true });
     window.addEventListener('resize', checkPosition);
     checkPosition();
     return () => {
+      observer?.disconnect();
       window.removeEventListener('scroll', checkPosition);
       window.removeEventListener('resize', checkPosition);
     };
