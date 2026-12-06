@@ -1727,7 +1727,7 @@ export class BetaStorage {
         ));
         const memberIds = Array.from(new Set<string>(plan.approvals.map(approval => approval.memberId)));
         const memberSnapshots = await Promise.all(memberIds.map(memberId =>
-          trackedTransactionGet<Member>(transaction, doc(db, 'members', memberId), {
+          trackedTransactionGet(transaction, doc(db, 'members', memberId), {
             file: 'storage.ts',
             functionName: 'batchApproveAllPending',
             collection: 'members',
