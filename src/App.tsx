@@ -205,7 +205,7 @@ export default function App() {
         <main className="flex-1">
           {session.isOfficer && (activeSection === 'tracker' || activeSection === 'analytics') && (
             <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
-              <span>Analytics uses explicitly loaded pages only (up to 25 documents per request; 150-read local officer safeguard per tab, not a Firebase billing quota).</span>
+              <span>Analytics uses explicitly loaded pages only (up to 25 documents per request; 500-read local officer safeguard per tab, not a Firebase billing quota).</span>
               <button type="button" onClick={() => { void runOfficerRead(loadOfficerRosterPage); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load roster page</button>
               <button type="button" onClick={() => { void runOfficerRead(loadOfficerHistory); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load history page</button>
               <button type="button" onClick={() => { void runOfficerRead(() => loadOfficerAdminPage('meetingPointAwards')); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load award page</button>

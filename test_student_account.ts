@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToString } from 'react-dom/server';
-import { collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, limit, query, setDoc, terminate } from 'firebase/firestore';
+import { collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, limit, query, setDoc, terminate, writeBatch } from 'firebase/firestore';
 import { db } from './src/firebase.ts';
 import App from './src/App.tsx';
 import { BetaStorage } from './src/services/storage.ts';
@@ -60,6 +60,24 @@ const officerRosterRefs = Array.from({ length: 25 }, (_, index) =>
 );
 const pendingSubmissionRefs = Array.from({ length: 30 }, (_, index) =>
   doc(db, 'submissions', `pending-${studentId}-${String(index).padStart(2, '0')}`)
+);
+const batchApprovalRunId = Date.now().toString();
+const batchApprovalMembers = Array.from({ length: 100 }, (_, index) => {
+  const suffix = String(index).padStart(3, '0');
+  return {
+    id: `batch-approval-${batchApprovalRunId}-${suffix}`,
+    firstName: 'Batch',
+    lastName: `Approver ${suffix}`,
+    name: `A Batch Approver ${suffix}`,
+    email: `batch-approval-${batchApprovalRunId}-${suffix}@example.invalid`,
+    studentId: `${studentId.slice(0, 5)}${String(index).padStart(5, '0')}`,
+    totalPoints: 0,
+    gradeLevel: 11
+  };
+});
+const batchApprovalMemberRefs = batchApprovalMembers.map(member => doc(db, 'members', member.id));
+const batchApprovalSubmissionRefs = batchApprovalMembers.map((_, index) =>
+  doc(db, 'submissions', `zz-batch-approval-${batchApprovalRunId}-${String(index).padStart(3, '0')}`)
 );
 
 async function run(): Promise<void> {
@@ -288,7 +306,7 @@ async function run(): Promise<void> {
       isOfficer: true
     });
     await BetaStorage.loadSessionData({ token: 'officer-test-token', email: 'officer@example.invalid', isOfficer: true });
-    assert.equal(getSessionReadBudget().limit, 150, 'officer sessions should receive the 150-read ceiling');
+    assert.equal(getSessionReadBudget().limit, 500, 'officer sessions should receive the 500-read ceiling');
     const [pendingPage, duplicatePendingPage] = await Promise.all([
       BetaStorage.loadOfficerPendingSubmissions(),
       BetaStorage.loadOfficerPendingSubmissions()
@@ -309,11 +327,12 @@ async function run(): Promise<void> {
     const secondRosterPage = await BetaStorage.loadOfficerRosterPage();
     assert.equal(secondRosterPage.members.length, 25, 'officers should be able to load a full second roster page');
     assert.equal(secondRosterPage.hasMore, true);
-    assert.equal(getSessionReadBudget().used, 81, 'officer config, approvals, directory metadata/synchronization, and two roster pages should fit below 150 reads');
+    assert.equal(getSessionReadBudget().used, 81, 'officer config, approvals, directory metadata/synchronization, and two roster pages should fit below 500 reads');
 
     setFirestoreReadTraceForTests(false);
     const emptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));
-    for (let index = 0; index < 69; index++) {
+    const readsToOfficerCeiling = getSessionReadBudget().remaining;
+    for (let index = 0; index < readsToOfficerCeiling; index++) {
       await trackedGetDocs(emptyReadQuery, {
         file: 'test_student_account.ts',
         functionName: 'officerBudgetCeilingTest',
@@ -321,7 +340,7 @@ async function run(): Promise<void> {
         maximum: 1
       });
     }
-    assert.equal(getSessionReadBudget().used, 150, 'the officer read ceiling should stop at exactly 150 estimates');
+    assert.equal(getSessionReadBudget().used, 500, 'the officer read ceiling should stop at exactly 500 estimates');
     await assert.rejects(
       trackedGetDocs(emptyReadQuery, {
         file: 'test_student_account.ts',
@@ -329,13 +348,100 @@ async function run(): Promise<void> {
         collection: 'read-budget-empty-test',
         maximum: 1
       }),
-      /read budget reached \(150\/150\)/,
-      'further officer reads must be blocked after the 150-read ceiling'
+      /read budget reached \(500\/500\)/,
+      'further officer reads must be blocked after the 500-read ceiling'
     );
     resetSessionReadBudget();
     assert.equal(getSessionReadBudget().used, 0, 'an explicit budget reset should allow an officer to continue');
-    assert.equal(getSessionReadBudget().limit, 150, 'resetting an officer budget must preserve the officer limit');
+    assert.equal(getSessionReadBudget().limit, 500, 'resetting an officer budget must preserve the officer limit');
     await Promise.all(officerRosterRefs.map(reference => deleteDoc(reference)));
+
+    const batchApprovalGradeRef = doc(db, 'publicDirectory', 'grade-11');
+    const [originalDirectoryMetadata, originalGradeDirectory] = await Promise.all([
+      getDoc(directoryMetadataRef),
+      getDoc(batchApprovalGradeRef)
+    ]);
+    assert.ok(originalDirectoryMetadata.exists(), 'the 100-approval test needs initialized directory metadata');
+    assert.ok(originalGradeDirectory.exists(), 'the 100-approval test needs an initialized grade summary');
+    const originalMetadataData = originalDirectoryMetadata.data()!;
+    const originalGradeData = originalGradeDirectory.data()!;
+    const originalGradeMembers = Array.isArray(originalGradeData.members) ? originalGradeData.members : [];
+    try {
+      const setupBatch = writeBatch(db);
+      batchApprovalMembers.forEach((member, index) => {
+        setupBatch.set(batchApprovalMemberRefs[index], member);
+        setupBatch.set(batchApprovalSubmissionRefs[index], {
+          id: batchApprovalSubmissionRefs[index].id,
+          studentName: member.name,
+          studentId: member.studentId,
+          studentEmail: member.email,
+          timestamp: new Date().toISOString(),
+          category: '100-person approval regression',
+          status: 'Pending',
+          points: 1,
+          hours: 0
+        });
+      });
+      setupBatch.set(batchApprovalGradeRef, {
+        ...originalGradeData,
+        members: [
+          ...originalGradeMembers,
+          ...batchApprovalMembers.map(member => ({
+            id: member.id,
+            name: member.name,
+            gradeLevel: member.gradeLevel,
+            totalPoints: member.totalPoints
+          }))
+        ]
+      });
+      setupBatch.set(directoryMetadataRef, {
+        ...originalMetadataData,
+        memberCount: Number(originalMetadataData.memberCount || 0) + batchApprovalMembers.length
+      });
+      await setupBatch.commit();
+
+      sessionValues.clear();
+      resetSessionReadBudgetForTests();
+      BetaStorage.setSessionDataScope(null);
+      const batchApprovalSession = {
+        token: 'officer-100-approval-test-token',
+        email: 'officer@example.invalid',
+        isOfficer: true
+      };
+      BetaStorage.setSessionDataScope(batchApprovalSession);
+      await BetaStorage.loadSessionData(batchApprovalSession);
+      for (let page = 0; page < 4; page++) await BetaStorage.loadOfficerRosterPage();
+      for (let page = 0; page < 4; page++) await BetaStorage.loadOfficerPendingSubmissions();
+
+      const loadedMemberIds = new Set(BetaStorage.getMembers().map(member => member.id));
+      const loadedSubmissionIds = new Set(BetaStorage.getSubmissions().map(submission => submission.id));
+      assert.ok(batchApprovalMembers.every(member => loadedMemberIds.has(member.id)), 'the four roster pages should load all 100 approval targets');
+      assert.ok(batchApprovalSubmissionRefs.every(reference => loadedSubmissionIds.has(reference.id)), 'the four queue pages should load all 100 pending submissions');
+      assert.equal(getSessionReadBudget().limit, 500, 'the approval workflow should use the larger officer safeguard');
+
+      const batchApprovalResult = await BetaStorage.batchApproveAllPending();
+      assert.equal(batchApprovalResult.success, true, batchApprovalResult.error);
+      assert.equal(batchApprovalResult.count, 100, 'the officer should be able to approve 100 unique students in one batch');
+      assert.equal(batchApprovalResult.skipped, 0, 'all 100 test submissions should match a unique student');
+      assert.ok(getSessionReadBudget().used <= 500, 'loading and approving 100 students should fit within the officer safeguard');
+      assert.equal(
+        BetaStorage.getSubmissions().filter(submission =>
+          batchApprovalSubmissionRefs.some(reference => reference.id === submission.id)
+          && submission.status === 'Approved'
+        ).length,
+        100,
+        'all 100 local queue entries should update after successful approval'
+      );
+      assert.equal((await getDoc(batchApprovalMemberRefs[0])).data()?.totalPoints, 1, 'approval should persist the student point total');
+    } finally {
+      const cleanupBatch = writeBatch(db);
+      batchApprovalMemberRefs.forEach(reference => cleanupBatch.delete(reference));
+      batchApprovalSubmissionRefs.forEach(reference => cleanupBatch.delete(reference));
+      cleanupBatch.set(batchApprovalGradeRef, originalGradeData);
+      cleanupBatch.set(directoryMetadataRef, originalMetadataData);
+      await cleanupBatch.commit();
+      BetaStorage.setSessionDataScope(null);
+    }
 
     sessionValues.clear();
     resetSessionReadBudgetForTests();
@@ -394,6 +500,7 @@ async function run(): Promise<void> {
       'student reads must be blocked above the 40-read ceiling'
     );
 
+    const readsBeforeStudentSubmissions = getSessionReadBudget().used;
     const savedSubmission = await BetaStorage.addSubmission(
       expectedOriginalName,
       registeredAccount?.email || '',
@@ -408,6 +515,27 @@ async function run(): Promise<void> {
     assert.equal(savedSubmission.success, true);
     assert.ok(savedSubmission.submission);
     createdSubmissionIds.push(savedSubmission.submission.id);
+    for (let index = 1; index < 30; index++) {
+      const additionalSubmission = await BetaStorage.addSubmission(
+        expectedOriginalName,
+        registeredAccount?.email || '',
+        `Emulator Save Test ${index + 1}`,
+        1,
+        new Date().toISOString().slice(0, 10),
+        'Officer',
+        '',
+        'Testing confirmed writes',
+        studentId
+      );
+      assert.equal(additionalSubmission.success, true, `student submission ${index + 1} should be saved`);
+      assert.ok(additionalSubmission.submission);
+      createdSubmissionIds.push(additionalSubmission.submission.id);
+    }
+    assert.equal(
+      getSessionReadBudget().used,
+      readsBeforeStudentSubmissions,
+      '30 student submissions should not consume additional Firestore read-budget units'
+    );
     assert.equal(
       getSessionCache(`student-dashboard-${studentId}`),
       null,
