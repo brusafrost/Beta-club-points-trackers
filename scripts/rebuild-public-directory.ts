@@ -6,7 +6,7 @@ import { assertPublicDirectoryDocumentSize, createPublicDirectoryDocuments, PUBL
 import type { Member } from '../src/types';
 
 const PROJECT_ID = 'compact-plexus-clcf1';
-const PAGE_SIZE = 100;
+const PAGE_SIZE = 25;
 const METADATA_ID = '_metadata';
 
 async function verifyExistingPublicDirectory(
