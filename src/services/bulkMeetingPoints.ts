@@ -15,7 +15,9 @@ export async function awardBulkMeetingPoints(
   const meetingKey = meetingName.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
   if (!meetingKey) return { success: false, error: 'Meeting label must include a letter or number.' };
   const summaryReads = new Set(uniqueMembers.map(member => getPublicDirectoryBucket(member.gradeLevel))).size;
-  const requiredReadUnits = uniqueMembers.length * 2 + summaryReads + 2;
+  // Includes the initial meeting-receipt query, legacy audit receipt, per-student
+  // award receipts and member reads, plus directory metadata and touched buckets.
+  const requiredReadUnits = uniqueMembers.length * 2 + summaryReads + 3;
   if (requiredReadUnits > getSessionReadBudget().remaining) {
     const { limit } = getSessionReadBudget();
     return { success: false, error: `This award exceeds the ${limit}-read budget remaining for this tab session. Reset the tab read budget or select fewer students.` };
