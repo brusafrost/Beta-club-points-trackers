@@ -8,6 +8,7 @@ import {
   type Transaction
 } from 'firebase/firestore';
 
+// These are best-effort browser-side safeguards, not Firebase quota limits or security rules.
 const STUDENT_SESSION_READ_LIMIT = 40;
 const OFFICER_SESSION_READ_LIMIT = 150;
 const SESSION_STATE_KEY = 'betaclub_firestore_read_budget_v1';
@@ -116,16 +117,29 @@ function reserve(trace: ReadTrace): void {
     || budget.reads + budget.reserved + trace.maximum > limit
   ) {
     throw new Error(
-      `Firestore read budget reached (${budget.reads + budget.reserved}/${limit}).`
+      `The local per-tab Firestore read safeguard was reached (${budget.reads + budget.reserved}/${limit}).`
     );
   }
   budget.reserved += trace.maximum;
   saveBudget();
 }
 
+export type ReadResultSource = 'app' | 'firestore-cache' | 'server-response';
+
+/**
+ * The browser-side read guard estimates billable server reads. A cache-only
+ * result does not contact Firestore and therefore must not consume that guard.
+ * Server queries can still incur one minimum read even when they return no docs.
+ */
+export function estimateBillableReadUnits(returned: number, source: ReadResultSource): number {
+  if (source !== 'server-response') return 0;
+  const documentCount = Number.isFinite(returned) ? Math.max(0, Math.floor(returned)) : 0;
+  return Math.max(1, documentCount);
+}
+
 function settle(trace: ReadTrace, returned: number, cache: 'firestore-cache' | 'server-response' = 'server-response'): void {
   budget.reserved = Math.max(0, budget.reserved - trace.maximum);
-  const chargedEstimate = Math.max(1, returned);
+  const chargedEstimate = estimateBillableReadUnits(returned, cache);
   budget.reads += chargedEstimate;
   saveBudget();
   traceRead(trace, returned, cache, chargedEstimate);
