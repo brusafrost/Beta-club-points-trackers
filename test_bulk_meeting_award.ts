@@ -25,6 +25,7 @@ import { getActivityPointTotals } from './src/utils/activityPointTotals.ts';
 import type { EventItem, MeetingPointAward, Member, Submission } from './src/types/index.ts';
 import { createBatchApprovalPlan } from './src/utils/batchApprovalPlan.ts';
 import { PUBLIC_DIRECTORY_VERSION, toPublicDirectoryEntry } from './src/services/publicDirectory.ts';
+import { getSessionReadBudget, resetSessionReadBudgetForTests, setSessionReadBudgetRole, trackedGetDoc } from './src/services/firestoreReadBudget.ts';
 
 const emulatorAddress = process.env.FIRESTORE_EMULATOR_HOST;
 if (!emulatorAddress) throw new Error('Run this test through the Firestore emulator; refusing to use a non-emulator database.');
@@ -353,7 +354,29 @@ async function run(): Promise<void> {
     await Promise.all([legacyEntryRef, legacyStudentSubmissionRef].map(reference => deleteDoc(reference)));
     assert.equal((await getDocs(query(collection(database, 'submissions'), limit(25)))).size, 0);
     assert.equal((await getDocs(query(collection(database, 'events'), limit(25)))).size, 0, 'manual point subcategories and meeting labels do not create shared event categories');
-    console.log('Firestore emulator test passed: Beta-specific point categorization, no subcategory event writes, legacy migration, parser formats, selected awards, make-up batches, duplicate protection, and category preservation.');
+    // A one-student award requires six minimum server reads:
+    // receipt query + audit doc + award receipt + member + directory metadata + bucket.
+    resetSessionReadBudgetForTests();
+    setSessionReadBudgetRole(true, 'bulk-award-budget-test');
+    const budgetProbeTrace = {
+      file: 'test_bulk_meeting_award.ts',
+      functionName: 'bulkAwardBudgetPreflight',
+      collection: 'read-budget-probe',
+      maximum: 1
+    };
+    for (let index = 0; index < 145; index++) {
+      await trackedGetDoc(doc(database, 'read-budget-probe', `probe-${index}`), budgetProbeTrace);
+    }
+    const budgetBeforeAward = getSessionReadBudget();
+    assert.equal(budgetBeforeAward.remaining, 5, 'the test should leave fewer reads than one full one-student award needs');
+    const budgetLimitedMeeting = `Read Budget Check ${Date.now()}`;
+    const budgetLimitedResult = await awardBulkMeetingPoints(database, [firstMember], budgetLimitedMeeting);
+    assert.equal(budgetLimitedResult.success, false, 'bulk awards must stop before starting when the full read estimate does not fit');
+    assert.match(budgetLimitedResult.error || '', /read budget remaining/i, 'the user should receive a clear local-budget message');
+    assert.equal(getSessionReadBudget().used, budgetBeforeAward.used, 'preflight rejection must not spend reads or enter a transaction');
+    assert.equal((await getDoc(memberRefs[0])).data()?.totalPoints, 6, 'a rejected preflight must not change student points');
+
+    console.log('Firestore emulator test passed: Beta-specific point categorization, no subcategory event writes, legacy migration, parser formats, selected awards, make-up batches, duplicate protection, category preservation, and exact bulk-award read preflight.');
   } finally {
     const meetingAudits = (await getDocs(query(collection(database, 'auditLogs'), limit(25)))).docs
       .filter(snapshot => snapshot.data().details?.startsWith(`${meetingName}:`) || snapshot.id === legacyAuditRef.id)
