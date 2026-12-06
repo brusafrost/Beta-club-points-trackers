@@ -394,14 +394,25 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     onRefresh();
   };
 
-  const handleRemoveSubmission = (sub: Submission) => {
-    if (sub.status === 'Approved') {
-      BetaStorage.archiveApprovedSubmissions([sub.id]);
-      showToast({ title: 'Removed', message: 'Item archived and removed from queue. Points kept.', type: 'info' });
-    } else {
-      BetaStorage.deleteSubmission(sub.id);
-      showToast({ title: 'Removed', message: 'Item permanently deleted from queue.', type: 'info' });
+  const handleRemoveSubmission = async (sub: Submission) => {
+    const result = sub.status === 'Approved'
+      ? await BetaStorage.archiveApprovedSubmissions([sub.id])
+      : await BetaStorage.deleteSubmission(sub.id);
+    if (!result.success) {
+      showToast({
+        title: 'Could Not Remove Submission',
+        message: result.error || 'The submission was not changed. Please retry.',
+        type: 'error'
+      });
+      return;
     }
+    showToast({
+      title: 'Removed',
+      message: sub.status === 'Approved'
+        ? 'Item archived and removed from queue. Points kept.'
+        : 'Item permanently deleted from queue.',
+      type: 'info'
+    });
     onRefresh();
   };
 
@@ -425,37 +436,47 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     }
   };
 
-  const handleRejectAllPending = () => {
+  const handleRejectAllPending = async () => {
     if (pendingSubs.length === 0) {
       showToast({ title: 'Notice', message: 'No pending submissions in queue.', type: 'info' });
       return;
     }
     const note = window.prompt('Enter the feedback that should be sent with these rejections:');
     if (note === null) return;
-    const res = BetaStorage.batchRejectAllPending(note);
+    const res = await BetaStorage.batchRejectAllPending(note);
+    if (!res.success) {
+      showToast({ title: 'Bulk Rejection Failed', message: res.error || 'Pending submissions were not changed.', type: 'error' });
+      return;
+    }
     showToast({ title: 'Bulk Rejection Complete', message: `Rejected ${res.count} pending submissions with feedback.`, type: 'success' });
     onRefresh();
   };
 
-  const handleClearApprovedQueue = () => {
+  const handleClearApprovedQueue = async () => {
     if (activeApprovedSubs.length === 0) {
       showToast({ title: 'Notice', message: 'No active approved submissions to archive.', type: 'info' });
       return;
     }
-    const res = BetaStorage.archiveApprovedSubmissions();
-    if (res.success) {
-      showToast({
-        title: 'Queue Archived',
-        message: `Moved ${res.count} approved submissions to archive. All points remain intact.`,
-        type: 'success'
-      });
-      onRefresh();
+    const res = await BetaStorage.archiveApprovedSubmissions();
+    if (!res.success) {
+      showToast({ title: 'Archive Failed', message: res.error || 'Approved submissions were not changed.', type: 'error' });
+      return;
     }
+    showToast({
+      title: 'Queue Archived',
+      message: `Moved ${res.count} approved submissions to archive. All points remain intact.`,
+      type: 'success'
+    });
+    onRefresh();
   };
 
-  const handleSaveInlineNote = (subId: string) => {
+  const handleSaveInlineNote = async (subId: string) => {
     const note = inlineNotes[subId] || '';
-    BetaStorage.updateSubmissionOfficerNotes(subId, note);
+    const result = await BetaStorage.updateSubmissionOfficerNotes(subId, note);
+    if (!result.success) {
+      showToast({ title: 'Feedback Note Not Saved', message: result.error || 'The note was not saved.', type: 'error' });
+      return;
+    }
     showToast({
       title: 'Feedback Note Saved',
       message: 'Officer review note saved and visible to student.',
@@ -671,34 +692,50 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     }
   };
 
-  const handleSaveSettings = (e: React.FormEvent) => {
+  const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    BetaStorage.updateConfig({
-      pointCap: 40,
-      hoursRate: Number(editRate) || 1.0,
-      betaHoursTarget: Math.max(0, Number(editBetaHoursTarget) || 0),
-      nonBetaHoursTarget: Math.max(0, Number(editNonBetaHoursTarget) || 0),
-      officerCode: editCode.trim() || 'beta4216',
-      clubName: editClubName.trim() || 'National Beta Club',
-      schoolName: editSchoolName.trim() || 'Grayson High School'
-    });
-    showToast({
-      title: 'Configuration Saved',
-      message: 'Chapter point cap and security settings successfully updated.',
-      type: 'success'
-    });
-    onRefresh();
+    try {
+      await BetaStorage.updateConfig({
+        pointCap: 40,
+        hoursRate: Number(editRate) || 1.0,
+        betaHoursTarget: Math.max(0, Number(editBetaHoursTarget) || 0),
+        nonBetaHoursTarget: Math.max(0, Number(editNonBetaHoursTarget) || 0),
+        officerCode: editCode.trim() || 'beta4216',
+        clubName: editClubName.trim() || 'National Beta Club',
+        schoolName: editSchoolName.trim() || 'Grayson High School'
+      });
+      showToast({
+        title: 'Configuration Saved',
+        message: 'Chapter settings were saved successfully.',
+        type: 'success'
+      });
+      onRefresh();
+    } catch (error) {
+      showToast({
+        title: 'Configuration Not Saved',
+        message: error instanceof Error ? error.message : 'Firebase did not confirm the settings update.',
+        type: 'error'
+      });
+    }
   };
 
-  const promoteSubmissionCategory = (name: string, type: 'BETA' | 'NONBETA') => {
+  const promoteSubmissionCategory = async (name: string, type: 'BETA' | 'NONBETA') => {
     const normalizedName = name.trim().toLowerCase();
     if (events.some(event => event.name.trim().toLowerCase() === normalizedName)) {
       showToast({ title: 'Category Already Listed', message: 'This category is already in the official event catalog.', type: 'warning' });
       return;
     }
-    BetaStorage.addEvent({ name: name.trim(), type, description: 'Promoted from student submission categories' });
-    showToast({ title: 'Category Added', message: `${name} is now an official ${type === 'BETA' ? 'Beta-specific' : 'Non-Beta'} category. Existing submissions remain unchanged.`, type: 'success' });
-    onRefresh();
+    try {
+      await BetaStorage.addEvent({ name: name.trim(), type, description: 'Promoted from student submission categories' });
+      showToast({ title: 'Category Added', message: `${name} is now an official ${type === 'BETA' ? 'Beta-specific' : 'Non-Beta'} category. Existing submissions remain unchanged.`, type: 'success' });
+      onRefresh();
+    } catch (error) {
+      showToast({
+        title: 'Category Not Added',
+        message: error instanceof Error ? error.message : 'Firebase did not confirm the category creation.',
+        type: 'error'
+      });
+    }
   };
 
   const handleSaveEventCategory = async (event: EventItem) => {
@@ -1055,11 +1092,11 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
                       if (!window.confirm(`Permanently delete ${archive.name}? This removes the backup and any remaining submissions or comments. This cannot be undone.`)) return;
-                      const result = BetaStorage.permanentlyDeleteArchivedMember(`${archive.id}-${archive.deletedAt}`);
+                      const result = await BetaStorage.permanentlyDeleteArchivedMember(`${archive.id}-${archive.deletedAt}`);
                       showToast({ title: result.success ? 'Member Permanently Deleted' : 'Delete Failed', message: result.success ? `${archive.name}'s backup and records were removed.` : result.error || 'Could not permanently delete member.', type: result.success ? 'success' : 'error' });
-                      onRefresh();
+                      if (result.success) onRefresh();
                     }}
                     className="px-3 py-1.5 bg-red-50 text-red-700 border border-red-200 rounded-lg text-xs font-semibold shrink-0"
                   >Permanently Delete
@@ -1999,18 +2036,27 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
             </section>
 
             <form
-              onSubmit={e => {
+              onSubmit={async e => {
                 e.preventDefault();
-                if (!newEventName.trim()) return;
-                BetaStorage.addEvent({
-                  name: newEventName.trim(),
-                  type: newEventType,
-                  description: newEventDesc.trim() || 'Official chapter service activity'
-                });
-                setNewEventName('');
-                setNewEventDesc('');
-                showToast({ title: 'Event Created', message: `Added category: ${newEventName}`, type: 'success' });
-                onRefresh();
+                const name = newEventName.trim();
+                if (!name) return;
+                try {
+                  await BetaStorage.addEvent({
+                    name,
+                    type: newEventType,
+                    description: newEventDesc.trim() || 'Official chapter service activity'
+                  });
+                  setNewEventName('');
+                  setNewEventDesc('');
+                  showToast({ title: 'Event Created', message: `Added category: ${name}`, type: 'success' });
+                  onRefresh();
+                } catch (error) {
+                  showToast({
+                    title: 'Event Not Created',
+                    message: error instanceof Error ? error.message : 'Firebase did not confirm the category creation.',
+                    type: 'error'
+                  });
+                }
               }}
               className="space-y-2.5 p-3.5 bg-zinc-50 rounded-xl border border-zinc-200 text-xs"
             >
