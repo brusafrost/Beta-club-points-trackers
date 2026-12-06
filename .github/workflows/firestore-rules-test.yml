@@ -1,4 +1,4 @@
-name: Firestore Rules Tests
+name: Firestore Rules and Point Regression Tests
 
 on:
   pull_request:
@@ -7,8 +7,6 @@ on:
       - "firestore.rules"
       - "firebase.json"
       - "test_firestore_query_cap.ts"
-      - "test_bulk_meeting_award.ts"
-      - "src/utils/activityPointTotals.ts"
       - "test_bulk_meeting_award.ts"
       - "src/utils/activityPointTotals.ts"
       - "package.json"
@@ -20,6 +18,8 @@ on:
       - "firestore.rules"
       - "firebase.json"
       - "test_firestore_query_cap.ts"
+      - "test_bulk_meeting_award.ts"
+      - "src/utils/activityPointTotals.ts"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/firestore-rules-test.yml"
