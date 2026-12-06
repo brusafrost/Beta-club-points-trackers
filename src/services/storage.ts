@@ -889,23 +889,19 @@ export class BetaStorage {
 
   public static async loginOfficer(code: string): Promise<{ success: boolean; error?: string; token?: string }> {
     const enteredCode = String(code).replace(/\s+/g, '').toLowerCase();
-    if (enteredCode === DEFAULT_OFFICER_CODE) {
-      const session: AuthSession = { token: `tok-${Date.now()}`, email: 'officer@school.edu', isOfficer: true, name: 'Officer' };
-      this.saveSession(session);
-      return { success: true, token: session.token };
-    }
+    if (!enteredCode) return { success: false, error: 'Enter the officer code.' };
     try {
-      await this.initialize();
+      // Read the latest saved code so a previous default or stale tab cache cannot bypass a code change.
+      await this.initialize(true);
     } catch {
       return { success: false, error: 'Could not verify officer access. Please retry.' };
     }
     const configuredCode = String(localConfig.officerCode || DEFAULT_OFFICER_CODE).replace(/\s+/g, '').toLowerCase();
-    if (enteredCode === configuredCode) {
-      const session: AuthSession = { token: `tok-${Date.now()}`, email: 'officer@school.edu', isOfficer: true, name: 'Officer' };
-      this.saveSession(session);
-      return { success: true, token: session.token };
-    }
-    return { success: false, error: 'Invalid officer code' };
+    if (enteredCode !== configuredCode) return { success: false, error: 'Invalid officer code' };
+
+    const session: AuthSession = { token: `tok-${Date.now()}`, email: 'officer@school.edu', isOfficer: true, name: 'Officer' };
+    this.saveSession(session);
+    return { success: true, token: session.token };
   }
 
   public static async registerMember(firstName: string, lastName: string, studentId: string, email: string, gradeLevel: number = 11): Promise<{ success: boolean; member?: Member; error?: string }> {
