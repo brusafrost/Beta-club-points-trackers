@@ -117,7 +117,7 @@ function reserve(trace: ReadTrace): void {
     || budget.reads + budget.reserved + trace.maximum > limit
   ) {
     throw new Error(
-      `The local per-tab Firestore read safeguard was reached (${budget.reads + budget.reserved}/${limit}).`
+      `The local per-tab Firestore read budget safeguard was reached (${budget.reads + budget.reserved}/${limit}).`
     );
   }
   budget.reserved += trace.maximum;
