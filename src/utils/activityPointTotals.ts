@@ -3,8 +3,8 @@ import { BetaStorage } from '../services/storage';
 import { resolveServiceActivityType } from './serviceActivityType';
 import { submissionBelongsToMember } from './submissionBelongsToMember';
 
-const BETA_SPECIFIC_POINT_LIMIT = 4;
-const NON_BETA_POINT_LIMIT = 36;
+const BETA_SPECIFIC_POINT_LIMIT = 5;
+const NON_BETA_POINT_LIMIT = 35;
 const TOTAL_POINT_LIMIT = 40;
 
 export interface ActivityPointTotals {
@@ -41,7 +41,7 @@ export function getActivityPointTotals(
   totals.betaSpecific += memberAwards;
   totals.betaSpecific += (Number(member.manualPointAdjustment) || 0) - memberAwards;
   totals.betaSpecific += oldTranscriptCarryover;
-  // Keep the 40-point overall cap split into 4 Beta-specific and 36 Non-Beta
+  // Keep the 40-point overall cap split into 5 Beta-specific and 35 Non-Beta
   // points. Overflow is transferred in either direction instead of being lost.
   const rawBetaSpecific = Math.max(0, totals.betaSpecific);
   const rawNonBeta = Math.max(0, totals.nonBeta);
