@@ -770,7 +770,9 @@ export class BetaStorage {
   }
   private static log(action: string, target: string, details: string): void {
     const entry: AuditLog = { id: `audit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, action, target, details, timestamp: new Date().toISOString() };
-    setDoc(doc(db, 'auditLogs', entry.id), entry);
+    void setDoc(doc(db, 'auditLogs', entry.id), entry).catch(error => {
+      console.error('Could not write officer audit log:', error);
+    });
   }
   public static getMemberById(id: string): Member | undefined { return localMembers.find(m => m.id === id); }
   public static getMemberByStudentId(studentId: string): Member | undefined {
@@ -783,9 +785,9 @@ export class BetaStorage {
   public static getOfficers(): Officer[] { return [...localOfficers]; }
 
   // ---- CONFIG ----
-  public static updateConfig(newConfig: Partial<AppConfig>): AppConfig {
+  public static async updateConfig(newConfig: Partial<AppConfig>): Promise<AppConfig> {
     const updated = { ...localConfig, ...newConfig, pointCap: 40 };
-    setDoc(doc(db, 'config', 'main'), updated);
+    await setDoc(doc(db, 'config', 'main'), updated);
     localConfig = updated;
     setSessionCache('config', updated);
     triggerChange();
@@ -809,14 +811,13 @@ export class BetaStorage {
   }
 
   // ---- EVENTS ----
-  public static addEvent(evt: Omit<EventItem, 'id'>): EventItem {
-    const id = `evt-${Date.now()}`;
+  public static async addEvent(evt: Omit<EventItem, 'id'>): Promise<EventItem> {
+    const id = `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const newEvent = { ...evt, id };
-    void setDoc(doc(db, 'events', id), newEvent).then(() => {
-      localEvents = [...localEvents, newEvent];
-      saveCatalogCache({ events: localEvents, officers: localOfficers });
-      triggerChange();
-    }).catch(error => console.error('Could not save event category:', error));
+    await setDoc(doc(db, 'events', id), newEvent);
+    localEvents = [...localEvents, newEvent];
+    saveCatalogCache({ events: localEvents, officers: localOfficers });
+    triggerChange();
     return newEvent;
   }
   public static async updateEvent(id: string, type: EventItem['type'], description: string): Promise<{ success: boolean; preserved?: number; error?: string }> {
@@ -1210,15 +1211,24 @@ export class BetaStorage {
     return { success: true };
   }
 
-  public static permanentlyDeleteArchivedMember(archiveId: string): { success: boolean; error?: string } {
+  public static async permanentlyDeleteArchivedMember(archiveId: string): Promise<{ success: boolean; error?: string }> {
     const archive = localDeletedMembers.find(member => `${member.id}-${member.deletedAt}` === archiveId);
     if (!archive) return { success: false, error: 'Archived member not found.' };
+    const remainingSubmissions = localSubmissions.filter(submission => submissionBelongsToMember(submission, archive));
+    if (remainingSubmissions.length > 499) {
+      return { success: false, error: 'Too many loaded submissions to delete safely in one batch. Load a smaller page and try again.' };
+    }
+
     const batch = writeBatch(db);
     batch.delete(doc(db, 'deletedMembers', archiveId));
-    localSubmissions
-      .filter(sub => submissionBelongsToMember(sub, archive))
-      .forEach(sub => batch.delete(doc(db, 'submissions', sub.id)));
-    batch.commit();
+    remainingSubmissions.forEach(sub => batch.delete(doc(db, 'submissions', sub.id)));
+    try {
+      await batch.commit();
+    } catch (error) {
+      reportFirestoreError('Could not permanently delete the archived member', error);
+      return { success: false, error: error instanceof Error ? error.message : 'The archived records could not be deleted.' };
+    }
+
     localDeletedMembers = localDeletedMembers.filter(existing => `${existing.id}-${existing.deletedAt}` !== archiveId);
     localSubmissions = localSubmissions.filter(submission => !submissionBelongsToMember(submission, archive));
     clearSessionCache(`student-dashboard-${archive.id}`);
@@ -1307,28 +1317,43 @@ export class BetaStorage {
     return this.addSubmission(studentName, studentEmail, inquiryTopic || 'Direct Officer Inquiry', 0, new Date().toISOString().split('T')[0], assignedTo || 'Officer', '', comments, studentId);
   }
 
-  public static updateSubmissionOfficerNotes(subId: string, notes: string): { success: boolean; error?: string } {
+  public static async updateSubmissionOfficerNotes(subId: string, notes: string): Promise<{ success: boolean; error?: string }> {
     const sub = localSubmissions.find(s => s.id === subId);
     if (!sub) return { success: false, error: 'Not found' };
     const updated = { ...sub, officerNotes: notes };
-    setDoc(doc(db, 'submissions', subId), updated, { merge: true });
-    upsertLocalSubmission(updated);
-    return { success: true };
+    try {
+      await setDoc(doc(db, 'submissions', subId), updated, { merge: true });
+      upsertLocalSubmission(updated);
+      return { success: true };
+    } catch (error) {
+      reportFirestoreError('Could not save officer review notes', error);
+      return { success: false, error: error instanceof Error ? error.message : 'Could not save the officer note.' };
+    }
   }
 
-  public static updateSubmissionComments(subId: string, comments: string): { success: boolean; error?: string } {
+  public static async updateSubmissionComments(subId: string, comments: string): Promise<{ success: boolean; error?: string }> {
     const sub = localSubmissions.find(s => s.id === subId);
     if (!sub) return { success: false, error: 'Not found' };
     const updated = { ...sub, comments };
-    setDoc(doc(db, 'submissions', subId), updated, { merge: true });
-    upsertLocalSubmission(updated);
-    return { success: true };
+    try {
+      await setDoc(doc(db, 'submissions', subId), updated, { merge: true });
+      upsertLocalSubmission(updated);
+      return { success: true };
+    } catch (error) {
+      reportFirestoreError('Could not save submission comments', error);
+      return { success: false, error: error instanceof Error ? error.message : 'Could not save the comment.' };
+    }
   }
 
-  public static deleteSubmission(subId: string): { success: boolean; error?: string } {
-    deleteDoc(doc(db, 'submissions', subId));
-    removeLocalSubmission(subId);
-    return { success: true };
+  public static async deleteSubmission(subId: string): Promise<{ success: boolean; error?: string }> {
+    try {
+      await deleteDoc(doc(db, 'submissions', subId));
+      removeLocalSubmission(subId);
+      return { success: true };
+    } catch (error) {
+      reportFirestoreError('Could not delete the submission', error);
+      return { success: false, error: error instanceof Error ? error.message : 'Could not delete the submission.' };
+    }
   }
 
   private static async findMemberForSubmission(submission: Submission): Promise<Member | null> {
@@ -1796,43 +1821,63 @@ export class BetaStorage {
     }
   }
 
-  public static batchRejectAllPending(notes: string): { success: boolean; count: number } {
+  public static async batchRejectAllPending(notes: string): Promise<{ success: boolean; count: number; error?: string }> {
     const pending = localSubmissions.filter(s => s.status === 'Pending');
     if (pending.length === 0) return { success: true, count: 0 };
+    if (pending.length > 500) return { success: false, count: 0, error: 'Too many pending records for one safe batch. Load and process a smaller page.' };
+
     const batch = writeBatch(db);
     pending.forEach(sub => batch.update(doc(db, 'submissions', sub.id), { status: 'Rejected', officerNotes: notes.trim() }));
-    batch.commit();
+    try {
+      await batch.commit();
+    } catch (error) {
+      reportFirestoreError('Could not reject pending submissions', error);
+      return { success: false, count: 0, error: error instanceof Error ? error.message : 'The pending submissions could not be rejected.' };
+    }
+
     pending.forEach(sub => upsertLocalSubmission({ ...sub, status: 'Rejected', officerNotes: notes.trim() }));
     this.log('Bulk rejection', `${pending.length} submissions`, notes.trim() || 'All pending submissions rejected.');
     return { success: true, count: pending.length };
   }
 
-  public static archiveApprovedSubmissions(subIds?: string[]): { success: boolean; count: number } {
+  public static async archiveApprovedSubmissions(subIds?: string[]): Promise<{ success: boolean; count: number; error?: string }> {
+    const approved = localSubmissions.filter(sub =>
+      sub.status === 'Approved' && (!subIds || subIds.includes(sub.id)) && sub.isArchivedFromQueue !== true
+    );
+    if (approved.length === 0) return { success: true, count: 0 };
+    if (approved.length > 500) return { success: false, count: 0, error: 'Too many approved records for one safe batch. Load and archive a smaller page.' };
+
     const batch = writeBatch(db);
-    let count = 0;
-    localSubmissions.forEach(sub => {
-      if (sub.status === 'Approved' && (!subIds || subIds.includes(sub.id))) {
-        batch.update(doc(db, 'submissions', sub.id), { isArchivedFromQueue: true });
-        upsertLocalSubmission({ ...sub, isArchivedFromQueue: true });
-        count++;
-      }
-    });
-    batch.commit();
-    return { success: true, count };
+    approved.forEach(sub => batch.update(doc(db, 'submissions', sub.id), { isArchivedFromQueue: true }));
+    try {
+      await batch.commit();
+    } catch (error) {
+      reportFirestoreError('Could not archive approved submissions', error);
+      return { success: false, count: 0, error: error instanceof Error ? error.message : 'The approved submissions could not be archived.' };
+    }
+
+    approved.forEach(sub => upsertLocalSubmission({ ...sub, isArchivedFromQueue: true }));
+    return { success: true, count: approved.length };
   }
 
-  public static unarchiveSubmissions(subIds?: string[]): { success: boolean; count: number } {
+  public static async unarchiveSubmissions(subIds?: string[]): Promise<{ success: boolean; count: number; error?: string }> {
+    const archived = localSubmissions.filter(sub =>
+      sub.isArchivedFromQueue && (!subIds || subIds.includes(sub.id))
+    );
+    if (archived.length === 0) return { success: true, count: 0 };
+    if (archived.length > 500) return { success: false, count: 0, error: 'Too many archived records for one safe batch. Load and restore a smaller page.' };
+
     const batch = writeBatch(db);
-    let count = 0;
-    localSubmissions.forEach(sub => {
-      if (sub.isArchivedFromQueue && (!subIds || subIds.includes(sub.id))) {
-        batch.update(doc(db, 'submissions', sub.id), { isArchivedFromQueue: false });
-        upsertLocalSubmission({ ...sub, isArchivedFromQueue: false });
-        count++;
-      }
-    });
-    batch.commit();
-    return { success: true, count };
+    archived.forEach(sub => batch.update(doc(db, 'submissions', sub.id), { isArchivedFromQueue: false }));
+    try {
+      await batch.commit();
+    } catch (error) {
+      reportFirestoreError('Could not restore archived submissions', error);
+      return { success: false, count: 0, error: error instanceof Error ? error.message : 'The archived submissions could not be restored.' };
+    }
+
+    archived.forEach(sub => upsertLocalSubmission({ ...sub, isArchivedFromQueue: false }));
+    return { success: true, count: archived.length };
   }
 
   // --- STUBS FOR OLD FEATURES ---
