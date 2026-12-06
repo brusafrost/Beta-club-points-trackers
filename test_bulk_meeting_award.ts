@@ -232,9 +232,9 @@ async function run(): Promise<void> {
       'unitemized manual point adjustments are included in the Beta-specific total'
     );
     assert.deepEqual(
-      getActivityPointTotals({ ...totalsTestMember, manualPointAdjustment: 6 }, [], [], []),
-      { betaSpecific: 4, nonBeta: 2 },
-      'Beta-specific points above four transfer to Non-Beta'
+      getActivityPointTotals({ ...totalsTestMember, manualPointAdjustment: 7 }, [], [], []),
+      { betaSpecific: 5, nonBeta: 2 },
+      'Beta-specific points above five transfer to Non-Beta'
     );
     const nonBetaOverage: Submission = {
       ...testSubmission,
@@ -244,8 +244,8 @@ async function run(): Promise<void> {
     };
     assert.deepEqual(
       getActivityPointTotals(totalsTestMember, [nonBetaOverage], [], []),
-      { betaSpecific: 2, nonBeta: 36 },
-      'Non-Beta points above 36 transfer back to Beta-specific'
+      { betaSpecific: 3, nonBeta: 35 },
+      'Non-Beta points above 35 transfer back to Beta-specific'
     );
     const bothBucketsOverLimit: Submission = {
       ...nonBetaOverage,
@@ -259,7 +259,7 @@ async function run(): Promise<void> {
         [],
         []
       ),
-      { betaSpecific: 4, nonBeta: 36 },
+      { betaSpecific: 5, nonBeta: 35 },
       'both buckets preserve the 40-point overall cap'
     );
 
