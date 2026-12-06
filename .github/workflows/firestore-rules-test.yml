@@ -9,6 +9,7 @@ on:
       - "test_firestore_query_cap.ts"
       - "test_bulk_meeting_award.ts"
       - "src/utils/activityPointTotals.ts"
+      - "src/firebase.ts"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/firestore-rules-test.yml"
