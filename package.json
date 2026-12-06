@@ -13,7 +13,8 @@
     "test:student-history-browser": "tsx test_student_history_observer.browser.ts",
     "rebuild:public-directory": "tsx scripts/rebuild-public-directory.ts",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:firestore-query-cap": "npx --yes firebase-tools@14.17.0 emulators:exec --only firestore --project demo-beta-club \"tsx test_firestore_query_cap.ts\""
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
