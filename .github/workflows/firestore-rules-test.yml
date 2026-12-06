@@ -10,6 +10,11 @@ on:
       - "test_bulk_meeting_award.ts"
       - "src/utils/activityPointTotals.ts"
       - "src/firebase.ts"
+      - "src/services/storage.ts"
+      - "src/components/OfficerDashboard.tsx"
+      - "test_student_account.ts"
+      - "test_student_history_directory.ts"
+      - "src/services/publicDirectory.ts"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/firestore-rules-test.yml"
@@ -49,3 +54,7 @@ jobs:
         run: npm run test:firestore-query-cap
       - name: Test reciprocal point awards in the emulator
         run: npm run test:bulk-award
+      - name: Test student accounts and Firestore write confirmation
+        run: npm run test:student-account
+      - name: Test student history and roster directory
+        run: npm run test:student-history-directory
