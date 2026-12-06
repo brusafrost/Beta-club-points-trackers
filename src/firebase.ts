@@ -21,7 +21,7 @@ const app = initializeApp(firebaseConfig);
 // App Check is optional until a reCAPTCHA Enterprise site key is configured.
 // When enabled, Firebase SDK requests carry an App Check token. Enforcement must
 // also be enabled for Cloud Firestore in Firebase Console after rollout.
-const recaptchaEnterpriseSiteKey = import.meta.env.VITE_FIREBASE_APPCHECK_RECAPTCHA_ENTERPRISE_SITE_KEY?.trim();
+const recaptchaEnterpriseSiteKey = import.meta.env?.VITE_FIREBASE_APPCHECK_RECAPTCHA_ENTERPRISE_SITE_KEY?.trim();
 if (typeof window !== 'undefined' && recaptchaEnterpriseSiteKey) {
   initializeAppCheck(app, {
     provider: new ReCaptchaEnterpriseProvider(recaptchaEnterpriseSiteKey),
