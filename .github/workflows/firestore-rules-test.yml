@@ -7,6 +7,10 @@ on:
       - "firestore.rules"
       - "firebase.json"
       - "test_firestore_query_cap.ts"
+      - "test_bulk_meeting_award.ts"
+      - "src/utils/activityPointTotals.ts"
+      - "test_bulk_meeting_award.ts"
+      - "src/utils/activityPointTotals.ts"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/firestore-rules-test.yml"
@@ -42,3 +46,5 @@ jobs:
         run: npm ci
       - name: Test Firestore query limits in the emulator
         run: npm run test:firestore-query-cap
+      - name: Test reciprocal point awards in the emulator
+        run: npm run test:bulk-award
