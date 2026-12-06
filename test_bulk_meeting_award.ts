@@ -355,10 +355,10 @@ async function run(): Promise<void> {
     assert.equal((await getDocs(query(collection(database, 'events'), limit(25)))).size, 0, 'manual point subcategories and meeting labels do not create shared event categories');
     console.log('Firestore emulator test passed: Beta-specific point categorization, no subcategory event writes, legacy migration, parser formats, selected awards, make-up batches, duplicate protection, and category preservation.');
   } finally {
-    const meetingAudits = (await getDocs(collection(database, 'auditLogs'))).docs
+    const meetingAudits = (await getDocs(query(collection(database, 'auditLogs'), limit(25)))).docs
       .filter(snapshot => snapshot.data().details?.startsWith(`${meetingName}:`) || snapshot.id === legacyAuditRef.id)
       .map(snapshot => snapshot.ref);
-    const meetingEvents = (await getDocs(collection(database, 'events'))).docs
+    const meetingEvents = (await getDocs(query(collection(database, 'events'), limit(25)))).docs
       .filter(snapshot => [meetingName, legacyMeetingName, bulkEntryEventName, preservedEvent.name].includes(snapshot.data().name))
       .map(snapshot => snapshot.ref);
     const testSubmissionRefs = bulkEntryId ? [doc(database, 'submissions', bulkEntryId)] : [];
