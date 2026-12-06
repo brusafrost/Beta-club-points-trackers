@@ -364,7 +364,8 @@ async function run(): Promise<void> {
       collection: 'read-budget-probe',
       maximum: 1
     };
-    for (let index = 0; index < 145; index++) {
+    const readsToLeaveBeforeAward = Math.max(0, getSessionReadBudget().remaining - 5);
+    for (let index = 0; index < readsToLeaveBeforeAward; index++) {
       await trackedGetDoc(doc(database, 'read-budget-probe', `probe-${index}`), budgetProbeTrace);
     }
     const budgetBeforeAward = getSessionReadBudget();
