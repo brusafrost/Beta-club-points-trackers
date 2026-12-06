@@ -465,6 +465,8 @@ async function run(): Promise<void> {
 
     sessionValues.clear();
     resetSessionReadBudgetForTests();
+    const privacyLogin = await BetaStorage.loginStudent(studentId);
+    assert.equal(privacyLogin.success, true, 'the student privacy test should use the normal Student ID login path before changing session scope');
     BetaStorage.setSessionDataScope({
       token: 'student-privacy-test-token',
       email: registeredAccount?.email || '',
