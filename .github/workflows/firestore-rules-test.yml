@@ -26,6 +26,15 @@ on:
       - "test_firestore_query_cap.ts"
       - "test_bulk_meeting_award.ts"
       - "src/utils/activityPointTotals.ts"
+      - "src/services/storage.ts"
+      - "src/components/OfficerDashboard.tsx"
+      - "src/components/StudentDashboard.tsx"
+      - "test_student_account.ts"
+      - "test_student_history_directory.ts"
+      - "test_student_history_observer.browser.ts"
+      - "test_student_history_observer.tsx"
+      - "test_student_history_observer.html"
+      - "src/services/publicDirectory.ts"
       - "package.json"
       - "package-lock.json"
       - ".github/workflows/firestore-rules-test.yml"
@@ -58,3 +67,19 @@ jobs:
         run: npm run test:student-account
       - name: Test student history and roster directory
         run: npm run test:student-history-directory
+
+  ui-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install dependencies
+        run: npm ci
+      - name: Install Chromium for browser regressions
+        run: npx playwright install --with-deps chromium
+      - name: Test student history and officer dashboard behavior
+        run: npm run test:student-history-browser
