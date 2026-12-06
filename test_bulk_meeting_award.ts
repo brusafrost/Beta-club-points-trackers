@@ -8,6 +8,7 @@ import {
   getDoc,
   getDocs,
   getFirestore,
+  limit,
   query,
   setDoc,
   terminate,
@@ -191,7 +192,7 @@ async function run(): Promise<void> {
     assert.equal(bulkEntryResult.submission.category, bulkEntryEventName);
     assert.equal(bulkEntryResult.submission.status, 'Approved');
     assert.equal(bulkEntryResult.submission.activityType, 'BETA');
-    assert.equal((await getDocs(query(collection(database, 'events'), where('name', '==', bulkEntryEventName)))).size, 0, 'student point subcategories do not create shared event categories');
+    assert.equal((await getDocs(query(collection(database, 'events'), where('name', '==', bulkEntryEventName), limit(1)))).size, 0, 'student point subcategories do not create shared event categories');
     assert.equal((await getDoc(doc(database, 'submissions', bulkEntryId))).exists(), true);
     assert.deepEqual(
       getActivityPointTotals(totalsTestMember, [bulkEntryResult.submission], [], []),
@@ -213,7 +214,7 @@ async function run(): Promise<void> {
     assert.equal(awardResult.awarded, 1);
     assert.equal(awardResult.skipped, 0);
     assert.equal(awardResult.awards?.length, 1);
-    const savedMeetingEvents = await getDocs(query(collection(database, 'events'), where('name', '==', meetingName)));
+    const savedMeetingEvents = await getDocs(query(collection(database, 'events'), where('name', '==', meetingName), limit(1)));
     assert.equal(savedMeetingEvents.size, 0, 'awarding meeting points does not create a shared event category');
     const savedMeetingAward = (await getDoc(firstReceiptRef)).data() as MeetingPointAward;
     assert.deepEqual(
@@ -282,7 +283,7 @@ async function run(): Promise<void> {
     assert.equal((await getDoc(memberRefs[1])).data()?.totalPoints, 9);
     assert.equal((await getDoc(legacyReceiptRef)).exists(), false);
 
-    const auditDocs = (await getDocs(collection(database, 'auditLogs'))).docs
+    const auditDocs = (await getDocs(query(collection(database, 'auditLogs'), limit(25)))).docs
       .map(snapshot => snapshot.data())
       .filter(entry => entry.action === 'Bulk meeting points awarded' && entry.details?.startsWith(`${meetingName}:`));
     assert.equal(auditDocs.length, 2, 'a make-up batch should create a separate audit entry');
@@ -324,8 +325,8 @@ async function run(): Promise<void> {
     await Promise.all(categorySubmissionRefs.map(reference => deleteDoc(reference)));
     if (bulkEntryId) await deleteDoc(doc(database, 'submissions', bulkEntryId));
     await Promise.all([legacyEntryRef, legacyStudentSubmissionRef].map(reference => deleteDoc(reference)));
-    assert.equal((await getDocs(collection(database, 'submissions'))).size, 0);
-    assert.equal((await getDocs(collection(database, 'events'))).size, 0, 'manual point subcategories and meeting labels do not create shared event categories');
+    assert.equal((await getDocs(query(collection(database, 'submissions'), limit(25)))).size, 0);
+    assert.equal((await getDocs(query(collection(database, 'events'), limit(25)))).size, 0, 'manual point subcategories and meeting labels do not create shared event categories');
     console.log('Firestore emulator test passed: Beta-specific point categorization, no subcategory event writes, legacy migration, parser formats, selected awards, make-up batches, duplicate protection, and category preservation.');
   } finally {
     const meetingAudits = (await getDocs(collection(database, 'auditLogs'))).docs
