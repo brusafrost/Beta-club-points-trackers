@@ -42,9 +42,9 @@ When sign-in reports multiple profiles, an officer should review every active ro
 
 The web client now supports Firebase App Check with reCAPTCHA Enterprise. It sends App Check tokens only when `VITE_FIREBASE_APPCHECK_RECAPTCHA_ENTERPRISE_SITE_KEY` is configured at build time. To enable it for the GitHub Pages site:
 
-1. In Google Cloud, create a score-based reCAPTCHA Enterprise web key for the production host `brusafrost.github.io`. Do not add `localhost` to the production key.
+1. In Google Cloud, create a score-based reCAPTCHA Enterprise web key for every hostname that actually serves the portal to students and officers. Include `brusafrost.github.io` when using the GitHub Pages URL; include `beta-club-points-trackers.vercel.app` only if that Vercel hostname is a live user-facing deployment. Do not add `localhost` to a production key.
 2. In Firebase Console → **Security → App Check**, register this Firebase web app with that reCAPTCHA Enterprise key.
-3. In GitHub → repository **Settings → Secrets and variables → Actions → Variables**, add the public repository variable `FIREBASE_APPCHECK_RECAPTCHA_ENTERPRISE_SITE_KEY` with the site's key. The key is designed to be public; do not put a reCAPTCHA secret key in frontend code.
+3. For GitHub Pages builds, in GitHub → repository **Settings → Secrets and variables → Actions → Variables**, add the public repository variable `FIREBASE_APPCHECK_RECAPTCHA_ENTERPRISE_SITE_KEY` with the site's key. If Vercel is the live host, also set `VITE_FIREBASE_APPCHECK_RECAPTCHA_ENTERPRISE_SITE_KEY` in the Vercel project's environment variables for the production environment, then redeploy. The site key is designed to be public; never put a reCAPTCHA secret key in frontend code.
 4. Deploy the updated site, then inspect the Cloud Firestore App Check request metrics. Only after legitimate site traffic is verified should you enable **Enforce** for Cloud Firestore in App Check. Enabling enforcement rejects requests without a valid App Check attestation, so enabling it before the updated site is deployed can break student and officer access.
 5. Keep monitoring the metrics after enforcement. App Check helps block requests from unverified clients, but it does not authenticate a student or officer and is not a replacement for Firebase Authentication and least-privilege Firestore rules.
 
