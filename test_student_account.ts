@@ -5,7 +5,7 @@ import { collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, limit, qu
 import { db } from './src/firebase.ts';
 import App from './src/App.tsx';
 import { BetaStorage } from './src/services/storage.ts';
-import { clearSessionCachePrefix, getSessionCache, getSessionReadBudget, resetSessionReadBudget, resetSessionReadBudgetForTests, setFirestoreReadTraceForTests, setSessionCache, trackedGetDocs } from './src/services/firestoreReadBudget.ts';
+import { clearSessionCachePrefix, estimateBillableReadUnits, getSessionCache, getSessionReadBudget, resetSessionReadBudget, resetSessionReadBudgetForTests, setFirestoreReadTraceForTests, setSessionCache, trackedGetDocs } from './src/services/firestoreReadBudget.ts';
 import { PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION } from './src/services/publicDirectory.ts';
 
 const emulatorAddress = process.env.FIRESTORE_EMULATOR_HOST;
@@ -63,6 +63,10 @@ const pendingSubmissionRefs = Array.from({ length: 30 }, (_, index) =>
 );
 
 async function run(): Promise<void> {
+  assert.equal(estimateBillableReadUnits(0, 'server-response'), 1, 'an empty server query still has a minimum read estimate');
+  assert.equal(estimateBillableReadUnits(7, 'server-response'), 7, 'server results should count their returned documents');
+  assert.equal(estimateBillableReadUnits(7, 'firestore-cache'), 0, 'cached documents must not consume the local server-read safeguard');
+  assert.equal(estimateBillableReadUnits(0, 'app'), 0, 'application-cache hits must not consume the local server-read safeguard');
   try {
     const storageWarnings: string[] = [];
     BetaStorage.setOnStorageError(message => storageWarnings.push(message));
