@@ -232,9 +232,35 @@ async function run(): Promise<void> {
       'unitemized manual point adjustments are included in the Beta-specific total'
     );
     assert.deepEqual(
-      getActivityPointTotals({ ...totalsTestMember, manualPointAdjustment: 7 }, [], [], []),
-      { betaSpecific: 5, nonBeta: 2 },
-      'Beta-specific points above five transfer to Non-Beta'
+      getActivityPointTotals({ ...totalsTestMember, manualPointAdjustment: 6 }, [], [], []),
+      { betaSpecific: 4, nonBeta: 2 },
+      'Beta-specific points above four transfer to Non-Beta'
+    );
+    const nonBetaOverage: Submission = {
+      ...testSubmission,
+      id: `nonbeta-overflow-${Date.now()}`,
+      activityType: 'NONBETA',
+      points: 38
+    };
+    assert.deepEqual(
+      getActivityPointTotals(totalsTestMember, [nonBetaOverage], [], []),
+      { betaSpecific: 2, nonBeta: 36 },
+      'Non-Beta points above 36 transfer back to Beta-specific'
+    );
+    const bothBucketsOverLimit: Submission = {
+      ...nonBetaOverage,
+      id: `both-buckets-overflow-${Date.now()}`,
+      points: 37
+    };
+    assert.deepEqual(
+      getActivityPointTotals(
+        { ...totalsTestMember, manualPointAdjustment: 6 },
+        [bothBucketsOverLimit],
+        [],
+        []
+      ),
+      { betaSpecific: 4, nonBeta: 36 },
+      'both buckets preserve the 40-point overall cap'
     );
 
     const firstSaved = await getDoc(memberRefs[0]);
@@ -329,10 +355,10 @@ async function run(): Promise<void> {
     assert.equal((await getDocs(query(collection(database, 'events'), limit(25)))).size, 0, 'manual point subcategories and meeting labels do not create shared event categories');
     console.log('Firestore emulator test passed: Beta-specific point categorization, no subcategory event writes, legacy migration, parser formats, selected awards, make-up batches, duplicate protection, and category preservation.');
   } finally {
-    const meetingAudits = (await getDocs(collection(database, 'auditLogs'))).docs
+    const meetingAudits = (await getDocs(query(collection(database, 'auditLogs'), limit(25)))).docs
       .filter(snapshot => snapshot.data().details?.startsWith(`${meetingName}:`) || snapshot.id === legacyAuditRef.id)
       .map(snapshot => snapshot.ref);
-    const meetingEvents = (await getDocs(collection(database, 'events'))).docs
+    const meetingEvents = (await getDocs(query(collection(database, 'events'), limit(25)))).docs
       .filter(snapshot => [meetingName, legacyMeetingName, bulkEntryEventName, preservedEvent.name].includes(snapshot.data().name))
       .map(snapshot => snapshot.ref);
     const testSubmissionRefs = bulkEntryId ? [doc(database, 'submissions', bulkEntryId)] : [];
