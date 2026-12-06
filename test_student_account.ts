@@ -346,6 +346,13 @@ async function run(): Promise<void> {
       'approved submissions should load only after the history page is requested'
     );
 
+    const archiveResult = await BetaStorage.archiveApprovedSubmissions([otherSubmissionRef.id]);
+    assert.equal(archiveResult.success, true, 'archiving should resolve after Firestore accepts the update');
+    assert.equal((await getDoc(otherSubmissionRef)).data()?.isArchivedFromQueue, true, 'archive state must be saved before the method reports success');
+    const unarchiveResult = await BetaStorage.unarchiveSubmissions([otherSubmissionRef.id]);
+    assert.equal(unarchiveResult.success, true, 'unarchiving should resolve after Firestore accepts the update');
+    assert.equal((await getDoc(otherSubmissionRef)).data()?.isArchivedFromQueue, false, 'unarchive state must be saved before the method reports success');
+
     sessionValues.clear();
     resetSessionReadBudgetForTests();
     BetaStorage.setSessionDataScope({
@@ -428,9 +435,26 @@ async function run(): Promise<void> {
       'officer message save must resolve only after Firestore stores the record'
     );
 
+    const noteResult = await BetaStorage.updateSubmissionOfficerNotes(savedMessage.submission.id, 'Verified by officer test');
+    assert.equal(noteResult.success, true, 'officer notes should report success only after the server write completes');
+    assert.equal((await getDoc(doc(db, 'submissions', savedMessage.submission.id))).data()?.officerNotes, 'Verified by officer test');
+
+    const commentResult = await BetaStorage.updateSubmissionComments(savedSubmission.submission.id, 'Updated student comment');
+    assert.equal(commentResult.success, true, 'submission comments should report success only after the server write completes');
+    assert.equal((await getDoc(doc(db, 'submissions', savedSubmission.submission.id))).data()?.comments, 'Updated student comment');
+
+    const rejected = await BetaStorage.batchRejectAllPending('Emulator rejection confirmation');
+    assert.equal(rejected.success, true, 'bulk rejection should wait for the batch commit');
+    assert.equal((await getDoc(doc(db, 'submissions', savedSubmission.submission.id))).data()?.status, 'Rejected');
+    assert.equal((await getDoc(doc(db, 'submissions', savedMessage.submission.id))).data()?.status, 'Rejected');
+
+    const deleted = await BetaStorage.deleteSubmission(savedMessage.submission.id);
+    assert.equal(deleted.success, true, 'submission deletion should wait for the server response');
+    assert.equal((await getDoc(doc(db, 'submissions', savedMessage.submission.id))).exists(), false);
+
     BetaStorage.setSessionDataScope(null);
     assert.deepEqual(BetaStorage.getSubmissions(), [], 'logging out clears student-scoped submission data');
-    console.log('Student account emulator test passed: zero pre-login reads, scoped dashboards, TTL cache, 25-record pages, 40-read student and 150-read officer budgets, explicit officer budget reset, and confirmed writes.');
+    console.log('Student account emulator test passed: scoped login/history, read budgets and paging, confirmed point writes, archive/unarchive, notes/comments, bulk rejection, and deletion.');
   } finally {
     BetaStorage.setSessionDataScope(null);
     setFirestoreReadTraceForTests(false);
