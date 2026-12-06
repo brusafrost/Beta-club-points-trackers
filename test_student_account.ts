@@ -452,9 +452,17 @@ async function run(): Promise<void> {
     assert.equal(deleted.success, true, 'submission deletion should wait for the server response');
     assert.equal((await getDoc(doc(db, 'submissions', savedMessage.submission.id))).exists(), false);
 
+    await BetaStorage.updateConfig({ officerCode: 'emulator-officer-code' });
+    resetSessionReadBudgetForTests();
+    const retiredDefaultLogin = await BetaStorage.loginOfficer('beta4216');
+    assert.equal(retiredDefaultLogin.success, false, 'the built-in default code must stop working after an officer changes the saved code');
+    const configuredOfficerLogin = await BetaStorage.loginOfficer('emulator-officer-code');
+    assert.equal(configuredOfficerLogin.success, true, 'the latest saved officer code should still sign officers in');
+    BetaStorage.clearSession();
+
     BetaStorage.setSessionDataScope(null);
     assert.deepEqual(BetaStorage.getSubmissions(), [], 'logging out clears student-scoped submission data');
-    console.log('Student account emulator test passed: scoped login/history, read budgets and paging, confirmed point writes, archive/unarchive, notes/comments, bulk rejection, and deletion.');
+    console.log('Student account emulator test passed: scoped login/history, read budgets and paging, confirmed writes, code rotation, archive/unarchive, notes/comments, bulk rejection, and deletion.');
   } finally {
     BetaStorage.setSessionDataScope(null);
     setFirestoreReadTraceForTests(false);
