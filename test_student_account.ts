@@ -378,6 +378,7 @@ async function run(): Promise<void> {
           studentEmail: member.email,
           timestamp: new Date().toISOString(),
           category: '100-person approval regression',
+          activityType: 'BETA',
           status: 'Pending',
           points: 1,
           hours: 0
