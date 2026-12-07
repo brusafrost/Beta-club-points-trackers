@@ -95,6 +95,8 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   const [inboxFilter, setInboxFilter] = useState<'pending' | 'comments' | 'approved' | 'archived' | 'all'>('pending');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isApproveAllMenuOpen, setIsApproveAllMenuOpen] = useState(false);
+  const [areApprovalCatalogsLoaded, setAreApprovalCatalogsLoaded] = useState(false);
+  const [isLoadingApprovalCatalogs, setIsLoadingApprovalCatalogs] = useState(false);
   const [isBatchApproving, setIsBatchApproving] = useState(false);
 
   // Student History Tab state
@@ -183,20 +185,17 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     let active = true;
     setIsInitialDashboardLoading(true);
     setReadError(null);
-    void Promise.all([
-      onLoadOfficerPending().catch(error => {
-        if (active) setReadError(describeOfficerReadError(error));
-      }),
-      onLoadOfficerCatalogs().catch(error => {
+    void onLoadOfficerPending()
+      .catch(error => {
         if (active) setReadError(describeOfficerReadError(error));
       })
-    ]).finally(() => {
-      if (active) setIsInitialDashboardLoading(false);
-    });
+      .finally(() => {
+        if (active) setIsInitialDashboardLoading(false);
+      });
     return () => {
       active = false;
     };
-  }, [onLoadOfficerPending, onLoadOfficerCatalogs]);
+  }, [onLoadOfficerPending]);
 
   useEffect(() => {
     if ((activeTab !== 'roster' && activeTab !== 'students') || members.length > 0) return;
@@ -430,6 +429,32 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       type: 'info'
     });
     onRefresh();
+  };
+
+  const handleToggleApproveAllMenu = async () => {
+    if (isApproveAllMenuOpen) {
+      setIsApproveAllMenuOpen(false);
+      return;
+    }
+    if (areApprovalCatalogsLoaded) {
+      setIsApproveAllMenuOpen(true);
+      return;
+    }
+
+    setIsLoadingApprovalCatalogs(true);
+    try {
+      await onLoadOfficerCatalogs();
+      setAreApprovalCatalogsLoaded(true);
+      setIsApproveAllMenuOpen(true);
+    } catch (error) {
+      showToast({
+        title: 'Could Not Load Approval Categories',
+        message: error instanceof Error ? error.message : 'The Beta and Non-Beta categories could not be loaded. No submissions were changed.',
+        type: 'error'
+      });
+    } finally {
+      setIsLoadingApprovalCatalogs(false);
+    }
   };
 
   const handleApproveAllPending = async (activityType: ServiceActivityType) => {
@@ -1254,14 +1279,14 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
                   <div className="relative">
                     <button
                       type="button"
-                      onClick={() => setIsApproveAllMenuOpen(open => !open)}
-                      disabled={pendingSubs.length === 0 || isBatchApproving || isInitialDashboardLoading}
+                      onClick={() => void handleToggleApproveAllMenu()}
+                      disabled={pendingSubs.length === 0 || isBatchApproving || isInitialDashboardLoading || isLoadingApprovalCatalogs}
                       aria-expanded={isApproveAllMenuOpen}
                       aria-haspopup="menu"
                       className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 text-white rounded-xl text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 shadow-xs transition-colors"
                     >
                       <CheckCheck className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>{isBatchApproving ? 'Approving…' : `Approve All (${pendingSubs.length})`}</span>
+                      <span>{isBatchApproving ? 'Approving…' : isLoadingApprovalCatalogs ? 'Loading types…' : `Approve All (${pendingSubs.length})`}</span>
                       <ChevronDown className="w-3 h-3" />
                     </button>
                     {isApproveAllMenuOpen && (
