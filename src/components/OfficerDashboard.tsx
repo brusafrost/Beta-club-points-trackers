@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward } from '../types';
+import { Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward, ServiceActivityType } from '../types';
 import { BetaStorage } from '../services/storage';
 import { getSessionReadBudget, resetSessionReadBudget } from '../services/firestoreReadBudget';
 import { getUniqueMembers } from '../utils/memberDeduplicator';
@@ -38,6 +38,7 @@ import {
   UserCheck,
   Check,
   ChevronRight,
+  ChevronDown,
   Database,
   HardDrive,
   Save
@@ -93,6 +94,10 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   // Filter within Inbox tab
   const [inboxFilter, setInboxFilter] = useState<'pending' | 'comments' | 'approved' | 'archived' | 'all'>('pending');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [isApproveAllMenuOpen, setIsApproveAllMenuOpen] = useState(false);
+  const [areApprovalCatalogsLoaded, setAreApprovalCatalogsLoaded] = useState(false);
+  const [isLoadingApprovalCatalogs, setIsLoadingApprovalCatalogs] = useState(false);
+  const [isBatchApproving, setIsBatchApproving] = useState(false);
 
   // Student History Tab state
   const [selectedStudentMemberId, setSelectedStudentMemberId] = useState<string>(members[0]?.id || '');
@@ -264,6 +269,16 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
 
   // Derived datasets
   const pendingSubs = useMemo(() => submissions.filter(s => s.status === 'Pending'), [submissions]);
+  const pendingApprovalCounts = useMemo(() => {
+    const counts = { beta: 0, nonBeta: 0, unclassified: 0 };
+    pendingSubs.forEach(submission => {
+      const activityType = resolveServiceActivityType(submission, events);
+      if (activityType === 'BETA') counts.beta += 1;
+      else if (activityType === 'NONBETA') counts.nonBeta += 1;
+      else counts.unclassified += 1;
+    });
+    return counts;
+  }, [pendingSubs, events]);
   const activeApprovedSubs = useMemo(
     () => submissions.filter(s => s.status === 'Approved' && !s.isArchivedFromQueue),
     [submissions]
@@ -416,26 +431,66 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     onRefresh();
   };
 
-  const handleApproveAllPending = async () => {
-    if (pendingSubs.length === 0) {
-      showToast({ title: 'Notice', message: 'No pending submissions in queue.', type: 'info' });
+  const handleToggleApproveAllMenu = async () => {
+    if (isApproveAllMenuOpen) {
+      setIsApproveAllMenuOpen(false);
       return;
     }
-    const res = await BetaStorage.batchApproveAllPending();
-    if (!res.success) {
-      showToast({ title: 'Batch Approval Failed', message: res.error || 'Pending submissions were not approved.', type: 'error' });
+    if (areApprovalCatalogsLoaded) {
+      setIsApproveAllMenuOpen(true);
       return;
     }
-    if (res.success) {
+
+    setIsLoadingApprovalCatalogs(true);
+    try {
+      await onLoadOfficerCatalogs();
+      setAreApprovalCatalogsLoaded(true);
+      setIsApproveAllMenuOpen(true);
+    } catch (error) {
       showToast({
-        title: 'Batch Approval Complete',
-        message: `Approved ${res.count} submissions${res.capped ? `; ${res.capped} had points capped` : ''}${res.skipped ? `; ${res.skipped} unclassified or unmatched submissions remain pending` : ''}.`,
-        type: res.skipped || res.capped ? 'warning' : 'success'
+        title: 'Could Not Load Approval Categories',
+        message: error instanceof Error ? error.message : 'The Beta and Non-Beta categories could not be loaded. No submissions were changed.',
+        type: 'error'
       });
-      onRefresh();
+    } finally {
+      setIsLoadingApprovalCatalogs(false);
     }
   };
 
+  const handleApproveAllPending = async (activityType: ServiceActivityType) => {
+    const count = activityType === 'BETA' ? pendingApprovalCounts.beta : pendingApprovalCounts.nonBeta;
+    const typeLabel = activityType === 'BETA' ? 'Beta-specific' : 'Non-Beta';
+    if (count === 0) {
+      showToast({ title: 'Nothing to Approve', message: `There are no pending ${typeLabel} submissions in the loaded queue.`, type: 'info' });
+      return;
+    }
+    const confirmed = window.confirm(
+      `Approve all ${count} pending ${typeLabel} submissions? Other types and unclassified submissions will remain pending. The batch will stop before using the 50-read safety reserve.`
+    );
+    if (!confirmed) return;
+
+    setIsBatchApproving(true);
+    try {
+      const res = await BetaStorage.batchApproveAllPending(activityType);
+      if (!res.success) {
+        showToast({
+          title: res.error?.includes('read budget') ? 'Approval Paused to Protect Read Budget' : 'Batch Approval Failed',
+          message: res.error || 'No submissions were approved.',
+          type: 'error'
+        });
+        return;
+      }
+      showToast({
+        title: 'Batch Approval Complete',
+        message: `Approved ${res.count} ${typeLabel} submissions${res.capped ? `; ${res.capped} had points capped` : ''}${res.skipped ? `; ${res.skipped} unmatched or changed submissions remain pending` : ''}. Other activity types were not touched.`,
+        type: res.skipped || res.capped ? 'warning' : 'success'
+      });
+      setIsApproveAllMenuOpen(false);
+      onRefresh();
+    } finally {
+      setIsBatchApproving(false);
+    }
+  };
   const handleRejectAllPending = async () => {
     if (pendingSubs.length === 0) {
       showToast({ title: 'Notice', message: 'No pending submissions in queue.', type: 'info' });
@@ -1221,10 +1276,53 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
 
               {inboxFilter === 'pending' && (
                 <>
-                  <button type="button" onClick={handleApproveAllPending} disabled={pendingSubs.length === 0} className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 text-white rounded-xl text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 shadow-xs transition-colors">
-                    <CheckCheck className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Approve All ({pendingSubs.length})</span>
-                  </button>
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleApproveAllMenu()}
+                      disabled={pendingSubs.length === 0 || isBatchApproving || isInitialDashboardLoading || isLoadingApprovalCatalogs}
+                      aria-expanded={isApproveAllMenuOpen}
+                      aria-haspopup="menu"
+                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 text-white rounded-xl text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 shadow-xs transition-colors"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>{isBatchApproving ? 'Approving…' : isLoadingApprovalCatalogs ? 'Loading types…' : `Approve All (${pendingSubs.length})`}</span>
+                      <ChevronDown className="w-3 h-3" />
+                    </button>
+                    {isApproveAllMenuOpen && (
+                      <div role="menu" className="absolute right-0 top-full z-30 mt-2 w-72 rounded-xl border border-zinc-200 bg-white p-3 shadow-xl">
+                        <p className="mb-2 text-[11px] font-semibold text-zinc-700">Choose which service type to approve</p>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void handleApproveAllPending('BETA')}
+                          disabled={pendingApprovalCounts.beta === 0 || isBatchApproving}
+                          className="mb-2 flex w-full items-center justify-between rounded-lg bg-emerald-50 px-3 py-2 text-left text-xs font-semibold text-emerald-900 hover:bg-emerald-100 disabled:opacity-40"
+                        >
+                          <span>Approve all Beta-specific</span>
+                          <span>{pendingApprovalCounts.beta}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void handleApproveAllPending('NONBETA')}
+                          disabled={pendingApprovalCounts.nonBeta === 0 || isBatchApproving}
+                          className="flex w-full items-center justify-between rounded-lg bg-blue-50 px-3 py-2 text-left text-xs font-semibold text-blue-900 hover:bg-blue-100 disabled:opacity-40"
+                        >
+                          <span>Approve all Non-Beta</span>
+                          <span>{pendingApprovalCounts.nonBeta}</span>
+                        </button>
+                        {pendingApprovalCounts.unclassified > 0 && (
+                          <p className="mt-2 text-[10px] leading-relaxed text-amber-800">
+                            {pendingApprovalCounts.unclassified} unclassified submissions will remain pending until their service type is assigned.
+                          </p>
+                        )}
+                        <p className="mt-2 border-t border-zinc-100 pt-2 text-[10px] text-zinc-500">
+                          Read-budget protection keeps at least 50 local read units available. Only the selected type is processed.
+                        </p>
+                      </div>
+                    )}
+                  </div>
                   <button type="button" onClick={handleRejectAllPending} disabled={pendingSubs.length === 0} className="px-3.5 py-1.5 bg-red-50 hover:bg-red-100 disabled:opacity-40 text-red-800 border border-red-200 rounded-xl text-xs font-semibold whitespace-nowrap transition-colors">
                     Reject All
                   </button>

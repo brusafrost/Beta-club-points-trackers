@@ -79,6 +79,7 @@ const batchApprovalMemberRefs = batchApprovalMembers.map(member => doc(db, 'memb
 const batchApprovalSubmissionRefs = batchApprovalMembers.map((_, index) =>
   doc(db, 'submissions', `zz-batch-approval-${batchApprovalRunId}-${String(index).padStart(3, '0')}`)
 );
+const batchApprovalNonBetaRef = doc(db, 'submissions', `zz-batch-approval-nonbeta-${batchApprovalRunId}`);
 
 async function run(): Promise<void> {
   assert.equal(estimateBillableReadUnits(0, 'server-response'), 1, 'an empty server query still has a minimum read estimate');
@@ -377,10 +378,23 @@ async function run(): Promise<void> {
           studentEmail: member.email,
           timestamp: new Date().toISOString(),
           category: '100-person approval regression',
+          activityType: 'BETA',
           status: 'Pending',
           points: 1,
           hours: 0
         });
+      });
+      setupBatch.set(batchApprovalNonBetaRef, {
+        id: batchApprovalNonBetaRef.id,
+        studentName: batchApprovalMembers[0].name,
+        studentId: batchApprovalMembers[0].studentId,
+        studentEmail: batchApprovalMembers[0].email,
+        timestamp: new Date().toISOString(),
+        category: 'Non-Beta approval isolation regression',
+        activityType: 'NONBETA',
+        status: 'Pending',
+        points: 1,
+        hours: 1
       });
       setupBatch.set(batchApprovalGradeRef, {
         ...originalGradeData,
@@ -411,7 +425,7 @@ async function run(): Promise<void> {
       BetaStorage.setSessionDataScope(batchApprovalSession);
       await BetaStorage.loadSessionData(batchApprovalSession);
       for (let page = 0; page < 4; page++) await BetaStorage.loadOfficerRosterPage();
-      for (let page = 0; page < 4; page++) await BetaStorage.loadOfficerPendingSubmissions();
+      for (let page = 0; page < 5; page++) await BetaStorage.loadOfficerPendingSubmissions();
 
       const loadedMemberIds = new Set(BetaStorage.getMembers().map(member => member.id));
       const loadedSubmissionIds = new Set(BetaStorage.getSubmissions().map(submission => submission.id));
@@ -419,9 +433,26 @@ async function run(): Promise<void> {
       assert.ok(batchApprovalSubmissionRefs.every(reference => loadedSubmissionIds.has(reference.id)), 'the four queue pages should load all 100 pending submissions');
       assert.equal(getSessionReadBudget().limit, 500, 'the approval workflow should use the larger officer safeguard');
 
-      const batchApprovalResult = await BetaStorage.batchApproveAllPending();
+      const budgetProbe = query(collection(db, 'batch-approval-budget-probe'), limit(1));
+      while (getSessionReadBudget().remaining > 40) {
+        await trackedGetDocs(budgetProbe, {
+          file: 'test_student_account.ts',
+          functionName: 'batchApprovalReserveRegression',
+          collection: 'batch-approval-budget-probe',
+          maximum: 1
+        });
+      }
+      const protectedBatchResult = await BetaStorage.batchApproveAllPending('BETA');
+      assert.equal(protectedBatchResult.success, false, 'batch approval must refuse to consume the 50-read safety reserve');
+      assert.match(protectedBatchResult.error || '', /50.*reserve/i, 'the refusal should explain the protected read reserve');
+      assert.equal((await getDoc(batchApprovalSubmissionRefs[0])).data()?.status, 'Pending', 'a refused batch must not change submission status');
+      resetSessionReadBudget();
+
+      const batchApprovalResult = await BetaStorage.batchApproveAllPending('BETA');
       assert.equal(batchApprovalResult.success, true, batchApprovalResult.error);
       assert.equal(batchApprovalResult.count, 100, 'the officer should be able to approve 100 unique students in one batch');
+      assert.equal((await getDoc(batchApprovalNonBetaRef)).data()?.status, 'Pending', 'approving Beta-specific submissions must leave Non-Beta submissions untouched');
+      assert.ok(getSessionReadBudget().remaining >= 50, 'a successful batch must preserve the 50-read safety reserve');
       assert.equal(batchApprovalResult.skipped, 0, 'all 100 test submissions should match a unique student');
       assert.ok(getSessionReadBudget().used <= 500, 'loading and approving 100 students should fit within the officer safeguard');
       assert.equal(
@@ -437,6 +468,7 @@ async function run(): Promise<void> {
       const cleanupBatch = writeBatch(db);
       batchApprovalMemberRefs.forEach(reference => cleanupBatch.delete(reference));
       batchApprovalSubmissionRefs.forEach(reference => cleanupBatch.delete(reference));
+      cleanupBatch.delete(batchApprovalNonBetaRef);
       cleanupBatch.set(batchApprovalGradeRef, originalGradeData);
       cleanupBatch.set(directoryMetadataRef, originalMetadataData);
       await cleanupBatch.commit();

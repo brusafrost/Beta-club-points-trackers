@@ -1,5 +1,5 @@
 
-import { Member, DeletedMember, AuditLog, Submission, EventItem, Officer, AppConfig, AuthSession, SubmissionStatus, MeetingPointAward, OldTranscriptEntry } from '../types';
+import { Member, DeletedMember, AuditLog, Submission, EventItem, Officer, AppConfig, AuthSession, SubmissionStatus, MeetingPointAward, OldTranscriptEntry, ServiceActivityType } from '../types';
 import { collection, doc, setDoc, deleteDoc, writeBatch, limit, query, runTransaction, where, or, orderBy, startAfter, documentId, increment, type Firestore } from 'firebase/firestore';
 import { db } from '../firebase';
 import { clearSessionCache, clearSessionCachePrefix, getSessionCache, getSessionReadBudget, grantStudentHistoryPageReadAllowance, setSessionCache, setSessionReadBudgetRole, trackedGetDoc, trackedGetDocs, trackedTransactionGet } from './firestoreReadBudget';
@@ -1730,11 +1730,71 @@ export class BetaStorage {
     };
   }
 
-  public static async batchApproveAllPending(): Promise<{ success: boolean; count: number; skipped: number; capped: number; error?: string }> {
-    const pending = localSubmissions.filter(s => s.status === 'Pending');
-    const plan = createBatchApprovalPlan(pending, localMembers, localEvents, localConfig.pointCap);
+  public static async batchApproveAllPending(activityType?: ServiceActivityType): Promise<{ success: boolean; count: number; skipped: number; capped: number; error?: string }> {
+    const pending = localSubmissions.filter(submission =>
+      submission.status === 'Pending'
+      && (!activityType || resolveServiceActivityType(submission, localEvents) === activityType)
+    );
+    if (pending.length === 0) return { success: true, count: 0, skipped: 0, capped: 0 };
+
+    const identityKey = (submission: Submission) =>
+      `${(submission.studentId || '').trim()}|${submission.studentEmail.toLowerCase().trim()}`;
+    const localMatches = (submission: Submission) => localMembers.filter(member =>
+      (submission.studentId && (member.studentId || '').trim() === submission.studentId.trim())
+      || member.email.toLowerCase().trim() === submission.studentEmail.toLowerCase().trim()
+    );
+    const lookupKeys = new Set(
+      pending
+        .filter(submission => localMatches(submission).length === 0 && Boolean(submission.studentId || submission.studentEmail))
+        .map(identityKey)
+    );
+    const memberKeys = new Set(pending.map(identityKey));
+    // findMemberForSubmission reserves up to two reads for each uncached identity.
+    // The transaction then reads each submission/member plus the directory metadata
+    // and up to five grade summaries. Keep a fixed reserve for transaction retries
+    // and other officer actions instead of allowing this batch to consume the tab budget.
+    const estimatedReadUnits = (lookupKeys.size * 2) + pending.length + memberKeys.size + 6;
+    const budget = getSessionReadBudget();
+    const safetyReserve = Math.max(50, Math.ceil(budget.limit * 0.1));
+    if (budget.remaining < estimatedReadUnits + safetyReserve) {
+      return {
+        success: false,
+        count: 0,
+        skipped: pending.length,
+        capped: 0,
+        error: `Batch approval was not started to protect the read budget. This batch may need up to ${estimatedReadUnits} read units, but only ${budget.remaining} remain. The system keeps at least ${safetyReserve} units in reserve; no submissions or points were changed.`
+      };
+    }
+
+    const resolvedMembers = new Map<string, Member>();
+    const resolvedIdentities = new Set<string>();
+    const unresolvedIdentities = new Set<string>();
+    try {
+      for (const submission of pending) {
+        const key = identityKey(submission);
+        if (resolvedIdentities.has(key) || unresolvedIdentities.has(key)) continue;
+        const member = await this.findMemberForSubmission(submission);
+        if (member) {
+          resolvedMembers.set(member.id, member);
+          resolvedIdentities.add(key);
+        } else {
+          unresolvedIdentities.add(key);
+        }
+      }
+    } catch (error) {
+      reportFirestoreError('Could not resolve students for batch approval', error);
+      return {
+        success: false,
+        count: 0,
+        skipped: pending.length,
+        capped: 0,
+        error: error instanceof Error ? error.message : 'Student profiles could not be verified. No submissions were approved.'
+      };
+    }
+
+    const plan = createBatchApprovalPlan(pending, [...resolvedMembers.values()], localEvents, localConfig.pointCap);
     if (plan.approvals.length === 0) {
-      return { success: true, count: 0, skipped: plan.skipped, capped: plan.capped };
+      return { success: true, count: 0, skipped: pending.length, capped: plan.capped };
     }
     try {
       const result = await runTransaction(db, async transaction => {
@@ -1809,7 +1869,12 @@ export class BetaStorage {
       triggerChange();
       const skipped = pending.length - result.approvals.length;
       const capped = plan.capped + result.capped;
-      this.log('Bulk approval', `${result.approvals.length} submissions`, `${skipped} unclassified, unmatched, or changed submissions left pending; ${capped} approvals reduced to remain within the point cap.`);
+      const scopeLabel = activityType === 'BETA'
+        ? 'Beta-specific'
+        : activityType === 'NONBETA'
+          ? 'Non-Beta'
+          : 'all';
+      this.log('Bulk approval', `${result.approvals.length} ${scopeLabel} submissions`, `${skipped} unclassified, unmatched, or changed submissions left pending; ${capped} approvals reduced to remain within the point cap.`);
       return { success: true, count: result.approvals.length, skipped, capped };
     } catch (error) {
       reportFirestoreError('Could not approve the pending submission batch', error);
