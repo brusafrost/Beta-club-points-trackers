@@ -1769,16 +1769,27 @@ export class BetaStorage {
     const resolvedMembers = new Map<string, Member>();
     const resolvedIdentities = new Set<string>();
     const unresolvedIdentities = new Set<string>();
-    for (const submission of pending) {
-      const key = identityKey(submission);
-      if (resolvedIdentities.has(key) || unresolvedIdentities.has(key)) continue;
-      const member = await this.findMemberForSubmission(submission);
-      if (member) {
-        resolvedMembers.set(member.id, member);
-        resolvedIdentities.add(key);
-      } else {
-        unresolvedIdentities.add(key);
+    try {
+      for (const submission of pending) {
+        const key = identityKey(submission);
+        if (resolvedIdentities.has(key) || unresolvedIdentities.has(key)) continue;
+        const member = await this.findMemberForSubmission(submission);
+        if (member) {
+          resolvedMembers.set(member.id, member);
+          resolvedIdentities.add(key);
+        } else {
+          unresolvedIdentities.add(key);
+        }
       }
+    } catch (error) {
+      reportFirestoreError('Could not resolve students for batch approval', error);
+      return {
+        success: false,
+        count: 0,
+        skipped: pending.length,
+        capped: 0,
+        error: error instanceof Error ? error.message : 'Student profiles could not be verified. No submissions were approved.'
+      };
     }
 
     const plan = createBatchApprovalPlan(pending, [...resolvedMembers.values()], localEvents, localConfig.pointCap);
