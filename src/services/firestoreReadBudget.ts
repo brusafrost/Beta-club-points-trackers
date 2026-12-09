@@ -13,7 +13,7 @@ const STUDENT_SESSION_READ_LIMIT = 40;
 const OFFICER_SESSION_READ_LIMIT = 500;
 const SESSION_STATE_KEY = 'betaclub_firestore_read_budget_v1';
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const PUBLIC_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PUBLIC_CACHE_TTL_MS = 60 * 60 * 1000;
 
 interface ReadBudgetState {
   sessionId: string;
