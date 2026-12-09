@@ -186,7 +186,11 @@ function removeLocalSubmission(submissionId: string): void {
 function saveCatalogCache(cache: { events: EventItem[]; officers: Officer[] }): void {
   catalogCache = cache;
   setSessionCache('catalogs', cache);
-  setPersistentPublicCache('student-events-v1', cache.events);
+  // Keep an already-established complete public cache in sync with officer
+  // edits. Do not seed a durable cache from a possibly truncated officer page.
+  if (getPersistentPublicCache<EventItem[]>('student-events-v1')) {
+    setPersistentPublicCache('student-events-v1', cache.events);
+  }
 }
 
 export class BetaStorage {
@@ -530,9 +534,9 @@ export class BetaStorage {
           ...(document.data() as EventItem),
           id: document.id
         }));
-        // Persist only a full catalog page or a page that reached the end.
-        // Never turn an incomplete, budget-truncated list into durable cache.
-        if (snapshot.size < pageSize || pageSize === 25) {
+        // Persist only when the result proves that the collection ended.
+        // An exactly full page could be truncated, even at the 25-item cap.
+        if (snapshot.size < pageSize) {
           setPersistentPublicCache('student-events-v1', localEvents);
         }
         triggerChange();
@@ -558,7 +562,6 @@ export class BetaStorage {
       localEvents = cached.events;
       localOfficers = cached.officers;
       catalogCache = cached;
-      setPersistentPublicCache('student-events-v1', cached.events);
       triggerChange();
       return;
     }
