@@ -279,7 +279,9 @@ export class BetaStorage {
     // the bounded read budget. Failure to load this optional catalog does
     // not block the dashboard or the student's existing records.
     try {
-      await this.loadStudentEvents(force);
+      // Event categories are public reference data; keep using the durable
+      // cache even during a personal-history refresh.
+      await this.loadStudentEvents(false);
     } catch (error) {
       console.warn('Could not load the student event catalog:', error);
     }
