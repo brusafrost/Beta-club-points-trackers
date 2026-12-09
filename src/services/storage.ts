@@ -2,7 +2,7 @@
 import { Member, DeletedMember, AuditLog, Submission, EventItem, Officer, AppConfig, AuthSession, SubmissionStatus, MeetingPointAward, OldTranscriptEntry, ServiceActivityType } from '../types';
 import { collection, doc, setDoc, deleteDoc, writeBatch, limit, query, runTransaction, where, or, orderBy, startAfter, documentId, increment, type Firestore } from 'firebase/firestore';
 import { db } from '../firebase';
-import { clearSessionCache, clearSessionCachePrefix, getSessionCache, getSessionReadBudget, grantStudentHistoryPageReadAllowance, setSessionCache, setSessionReadBudgetRole, trackedGetDoc, trackedGetDocs, trackedTransactionGet } from './firestoreReadBudget';
+import { clearSessionCache, clearSessionCachePrefix, getPersistentPublicCache, getSessionCache, getSessionReadBudget, grantStudentHistoryPageReadAllowance, setPersistentPublicCache, setSessionCache, setSessionReadBudgetRole, trackedGetDoc, trackedGetDocs, trackedTransactionGet } from './firestoreReadBudget';
 import { awardBulkMeetingPoints } from './bulkMeetingPoints';
 import { parseOldTranscriptImportText } from '../utils/oldTranscriptImportParser';
 import { createOfficerPointEntry } from './officerPointEntries';
@@ -82,7 +82,8 @@ const inFlightReads = {
   catalogs: new Map<string, Promise<void>>(),
   adminPages: new Map<string, Promise<PageLoadResult>>(),
   studentHistoryPages: new Map<string, Promise<void>>(),
-  studentDirectories: new Map<string, Promise<PublicDirectoryEntry[]>>()
+  studentDirectories: new Map<string, Promise<PublicDirectoryEntry[]>>(),
+  studentEvents: new Map<string, Promise<EventItem[]>>()
 };
 
 function coalesceInFlight<T>(
@@ -185,6 +186,7 @@ function removeLocalSubmission(submissionId: string): void {
 function saveCatalogCache(cache: { events: EventItem[]; officers: Officer[] }): void {
   catalogCache = cache;
   setSessionCache('catalogs', cache);
+  setPersistentPublicCache('student-events-v1', cache.events);
 }
 
 export class BetaStorage {
@@ -271,6 +273,16 @@ export class BetaStorage {
       this.loadStudentHistoryCollectionPage(session, 'meetingPointAwards'),
       this.loadStudentHistoryCollectionPage(session, 'oldTranscriptEntries')
     ]);
+
+    // Student submission forms depend on the event catalog. Load it
+    // automatically after personal history so history gets first claim on
+    // the bounded read budget. Failure to load this optional catalog does
+    // not block the dashboard or the student's existing records.
+    try {
+      await this.loadStudentEvents(force);
+    } catch (error) {
+      console.warn('Could not load the student event catalog:', error);
+    }
   }
 
   private static loadStudentHistoryCollectionPage(
@@ -490,6 +502,46 @@ export class BetaStorage {
     return { members: pageMembers, hasMore: officerRosterHasMore };
   }
 
+  public static loadStudentEvents(force = false): Promise<EventItem[]> {
+    return coalesceInFlight(inFlightReads.studentEvents, 'student-events', async () => {
+      const cached = force ? null : getPersistentPublicCache<EventItem[]>('student-events-v1');
+      if (cached && Array.isArray(cached)) {
+        localEvents = cached;
+        triggerChange();
+        return [...localEvents];
+      }
+
+      const pageSize = Math.min(25, getSessionReadBudget().remaining);
+      if (pageSize < 1) return [...localEvents];
+
+      try {
+        const snapshot = await trackedGetDocs(
+          query(collection(db, 'events'), orderBy('name'), limit(pageSize)),
+          {
+            file: 'storage.ts',
+            functionName: 'loadStudentEvents',
+            collection: 'events',
+            maximum: pageSize
+          }
+        );
+        localEvents = snapshot.docs.map(document => ({
+          ...(document.data() as EventItem),
+          id: document.id
+        }));
+        // Persist only a full catalog page or a page that reached the end.
+        // Never turn an incomplete, budget-truncated list into durable cache.
+        if (snapshot.size < pageSize || pageSize === 25) {
+          setPersistentPublicCache('student-events-v1', localEvents);
+        }
+        triggerChange();
+        return [...localEvents];
+      } catch (error) {
+        console.warn('Could not load student event categories:', error);
+        return [...localEvents];
+      }
+    });
+  }
+
   public static loadOfficerCatalogs(force = false): Promise<void> {
     return coalesceInFlight(
       inFlightReads.catalogs,
@@ -504,6 +556,7 @@ export class BetaStorage {
       localEvents = cached.events;
       localOfficers = cached.officers;
       catalogCache = cached;
+      setPersistentPublicCache('student-events-v1', cached.events);
       triggerChange();
       return;
     }
@@ -623,29 +676,61 @@ export class BetaStorage {
       localPublicDirectoryLoaded = true;
       return Promise.resolve([...localPublicDirectory]);
     }
+    // Negative-cache an unavailable optional roster for the short session
+    // TTL so opening this tab again does not repeatedly read five missing docs.
+    if (getSessionCache<boolean>('student-directory-unavailable-v1')) {
+      localPublicDirectory = [];
+      localPublicDirectoryLoaded = false;
+      return Promise.resolve([]);
+    }
+
     return coalesceInFlight(inFlightReads.studentDirectories, 'public-directory', async () => {
-      const snapshots = await Promise.all(PUBLIC_DIRECTORY_BUCKETS.map(bucket =>
-        trackedGetDoc(doc(db, 'publicDirectory', `grade-${bucket}`), {
-          file: 'storage.ts',
-          functionName: 'loadStudentDirectory',
-          collection: 'publicDirectory',
-          maximum: 1
-        })
-      ));
-      if (snapshots.some(snapshot => !snapshot.exists())) {
-        throw new Error('The student directory has not been initialized. An officer must run the one-time roster projection rebuild.');
+      if (getSessionReadBudget().remaining < PUBLIC_DIRECTORY_BUCKETS.length) {
+        setSessionCache('student-directory-unavailable-v1', true);
+        localPublicDirectory = [];
+        localPublicDirectoryLoaded = false;
+        return [];
       }
-      const rebuildIds = snapshots.map(snapshot => String(snapshot.data().rebuildId || ''));
-      if (!rebuildIds[0] || rebuildIds.some(id => id !== rebuildIds[0])) {
-        throw new Error('The student directory projection is incomplete. An officer must rerun the guarded roster rebuild.');
+      try {
+        const snapshots = await Promise.all(PUBLIC_DIRECTORY_BUCKETS.map(bucket =>
+          trackedGetDoc(doc(db, 'publicDirectory', `grade-${bucket}`), {
+            file: 'storage.ts',
+            functionName: 'loadStudentDirectory',
+            collection: 'publicDirectory',
+            maximum: 1
+          })
+        ));
+        if (snapshots.some(snapshot => !snapshot.exists())) {
+          setSessionCache('student-directory-unavailable-v1', true);
+          localPublicDirectory = [];
+          localPublicDirectoryLoaded = false;
+          return [];
+        }
+        const rebuildIds = snapshots.map(snapshot => String(snapshot.data().rebuildId || ''));
+        if (!rebuildIds[0] || rebuildIds.some(id => id !== rebuildIds[0])) {
+          setSessionCache('student-directory-unavailable-v1', true);
+          localPublicDirectory = [];
+          localPublicDirectoryLoaded = false;
+          return [];
+        }
+        const entries = snapshots.flatMap(snapshot =>
+          parsePublicDirectoryEntries(snapshot.data().members)
+        ).sort((a, b) => b.totalPoints - a.totalPoints || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+        localPublicDirectory = entries;
+        localPublicDirectoryLoaded = true;
+        clearSessionCache('student-directory-unavailable-v1');
+        setSessionCache('student-directory-v1', localPublicDirectory);
+        triggerChange();
+        return [...localPublicDirectory];
+      } catch (error) {
+        // Directory data is optional; never turn its outage into a student
+        // dashboard, login, submission, or transcript failure.
+        console.warn('Student directory unavailable:', error);
+        setSessionCache('student-directory-unavailable-v1', true);
+        localPublicDirectory = [];
+        localPublicDirectoryLoaded = false;
+        return [];
       }
-      localPublicDirectory = snapshots.flatMap(snapshot =>
-        parsePublicDirectoryEntries(snapshot.data().members)
-      ).sort((a, b) => b.totalPoints - a.totalPoints || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-      localPublicDirectoryLoaded = true;
-      setSessionCache('student-directory-v1', localPublicDirectory);
-      triggerChange();
-      return [...localPublicDirectory];
     });
   }
   public static getDeletedMembers(): DeletedMember[] { return [...localDeletedMembers]; }
@@ -962,9 +1047,8 @@ export class BetaStorage {
         return { created: true, directorySynced };
       });
       if (!created.created) return { success: false, error: 'An account already exists for this student ID. Please sign in or ask an officer to help.' };
-      if (!created.directorySynced) {
-        onStorageErrorCallback?.('The public roster is not initialized yet. Your account was created, but the student directory will be available after an officer completes the guarded roster rebuild.');
-      }
+      // A missing public directory is expected to be non-blocking. The
+      // authoritative member record was saved successfully either way.
     } catch (error) {
       const details = describeOperationError(error);
       console.error('Could not register the student profile:', details);
