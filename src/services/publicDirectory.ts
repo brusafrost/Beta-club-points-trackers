@@ -126,7 +126,7 @@ export async function syncPublicDirectoryMembers(
 
     const removedIds = new Set(removedMembers.map(member => member.id));
     let memberCountDelta = 0;
-    for (const { bucket, snapshot, entries } of validSnapshots) {
+    const updates = validSnapshots.map(({ bucket, snapshot, entries }) => {
       const updated = new Map(
         entries
           .filter(entry => !removedIds.has(entry.id))
@@ -138,11 +138,18 @@ export async function syncPublicDirectoryMembers(
       const sorted = [...updated.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
       assertPublicDirectoryDocumentSize(sorted);
       memberCountDelta += sorted.length - entries.length;
-      transaction.update(snapshot.ref, { members: sorted, updatedAt: new Date().toISOString() });
-    }
+      return { ref: snapshot.ref, members: sorted };
+    });
+
+    // Validate every summary before queueing any projection write, so a
+    // malformed/oversized optional bucket cannot leave a partial projection.
+    const updatedAt = new Date().toISOString();
+    updates.forEach(update => {
+      transaction.update(update.ref, { members: update.members, updatedAt });
+    });
     transaction.update(metadataSnapshot.ref, {
       memberCount: metadata.memberCount + memberCountDelta,
-      updatedAt: new Date().toISOString()
+      updatedAt
     });
     return true;
   } catch (error) {
