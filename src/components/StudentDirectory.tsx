@@ -50,7 +50,7 @@ export const StudentDirectory: React.FC<StudentDirectoryProps> = ({ members, isL
       )}
       {!isLoading && !error && members.length === 0 && (
         <p className="rounded-xl border border-zinc-200 bg-white p-5 text-sm text-zinc-600">
-          The roster is empty.
+          The shared roster is not available right now. Your personal dashboard, transcript, and submissions still work normally.
         </p>
       )}
       {members.length > 0 && rankedMembers.length === 0 && (
