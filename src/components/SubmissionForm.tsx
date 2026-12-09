@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Member, EventItem, Officer, AppConfig } from '../types';
 import { BetaStorage } from '../services/storage';
 import { compressProofImage } from '../utils/imageCompressor';
@@ -33,9 +33,10 @@ export const SubmissionForm: React.FC<SubmissionFormProps> = ({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [successMsg, setSuccessMsg] = useState<string>('');
+  const categoryWasManuallySelected = useRef(false);
 
   useEffect(() => {
-    if (category === 'OTHER' && events.length > 0) {
+    if (!categoryWasManuallySelected.current && category === 'OTHER' && events.length > 0) {
       setCategory(events[0].name);
     }
   }, [category, events]);
@@ -180,7 +181,10 @@ export const SubmissionForm: React.FC<SubmissionFormProps> = ({
           </label>
           <select
             value={category}
-            onChange={(e) => setCategory(e.target.value)}
+            onChange={(e) => {
+              categoryWasManuallySelected.current = true;
+              setCategory(e.target.value);
+            }}
             className="w-full min-h-11 px-3.5 py-2.5 bg-zinc-50 border border-zinc-200 rounded-xl text-base sm:text-xs text-zinc-900 font-mono focus:outline-hidden focus:border-zinc-500"
           >
             <optgroup label="Official Beta Club Projects">
