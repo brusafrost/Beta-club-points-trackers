@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Member, EventItem, Officer, AppConfig } from '../types';
 import { BetaStorage } from '../services/storage';
 import { compressProofImage } from '../utils/imageCompressor';
@@ -33,6 +33,12 @@ export const SubmissionForm: React.FC<SubmissionFormProps> = ({
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [successMsg, setSuccessMsg] = useState<string>('');
+
+  useEffect(() => {
+    if (category === 'OTHER' && events.length > 0) {
+      setCategory(events[0].name);
+    }
+  }, [category, events]);
 
   const numHours = parseFloat(hours) || 0;
   const estimatedPoints = Math.round(numHours * (config.hoursRate || 1) * 10) / 10;
