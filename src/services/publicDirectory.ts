@@ -17,6 +17,7 @@ export const PUBLIC_DIRECTORY_BUCKETS = ['9', '10', '11', '12', 'other'] as cons
 export const PUBLIC_DIRECTORY_VERSION = 1;
 const MAX_DIRECTORY_DOCUMENT_BYTES = 900_000;
 const DIRECTORY_METADATA_ID = '_metadata';
+let publicDirectoryProjectionUnavailable = false;
 
 export function getPublicDirectoryBucket(gradeLevel: number | undefined): typeof PUBLIC_DIRECTORY_BUCKETS[number] {
   return gradeLevel === 9 || gradeLevel === 10 || gradeLevel === 11 || gradeLevel === 12
@@ -68,6 +69,7 @@ export async function syncPublicDirectoryMembers(
   // The public directory is an optional read-only projection. The members
   // collection remains authoritative, so a missing, stale, or partial
   // projection must never block student registration or member/point updates.
+  if (publicDirectoryProjectionUnavailable) return false;
   try {
     const metadataSnapshot = await trackedTransactionGet(
       transaction,
@@ -79,7 +81,10 @@ export async function syncPublicDirectoryMembers(
         maximum: 1
       }
     );
-    if (!metadataSnapshot.exists()) return false;
+    if (!metadataSnapshot.exists()) {
+      publicDirectoryProjectionUnavailable = true;
+      return false;
+    }
 
     const metadata = metadataSnapshot.data();
     if (
@@ -90,6 +95,7 @@ export async function syncPublicDirectoryMembers(
       || metadata.memberCount < 0
     ) {
       console.warn('Skipping optional public-directory sync because its metadata is missing or unsupported.');
+      publicDirectoryProjectionUnavailable = true;
       return false;
     }
 
@@ -121,6 +127,7 @@ export async function syncPublicDirectoryMembers(
     const validSnapshots = snapshots.filter((snapshot): snapshot is NonNullable<typeof snapshot> => snapshot !== null);
     if (validSnapshots.length !== snapshots.length) {
       console.warn('Skipping optional public-directory sync because one or more grade summaries are missing or invalid.');
+      publicDirectoryProjectionUnavailable = true;
       return false;
     }
 
@@ -156,6 +163,7 @@ export async function syncPublicDirectoryMembers(
     // Includes local read-budget exhaustion and an unavailable Firestore
     // projection. Do not let this derived directory break core member writes.
     console.warn('Skipping optional public-directory sync:', error);
+    publicDirectoryProjectionUnavailable = true;
     return false;
   }
 }
