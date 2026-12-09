@@ -118,14 +118,15 @@ export async function syncPublicDirectoryMembers(
       }
     }));
 
-    if (snapshots.some(snapshot => snapshot === null)) {
+    const validSnapshots = snapshots.filter((snapshot): snapshot is NonNullable<typeof snapshot> => snapshot !== null);
+    if (validSnapshots.length !== snapshots.length) {
       console.warn('Skipping optional public-directory sync because one or more grade summaries are missing or invalid.');
       return false;
     }
 
     const removedIds = new Set(removedMembers.map(member => member.id));
     let memberCountDelta = 0;
-    for (const { bucket, snapshot, entries } of snapshots) {
+    for (const { bucket, snapshot, entries } of validSnapshots) {
       const updated = new Map(
         entries
           .filter(entry => !removedIds.has(entry.id))
