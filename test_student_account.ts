@@ -6,7 +6,7 @@ import { db } from './src/firebase.ts';
 import App from './src/App.tsx';
 import { BetaStorage } from './src/services/storage.ts';
 import { clearPersistentPublicCache, clearSessionCachePrefix, estimateBillableReadUnits, getPersistentPublicCache, getSessionCache, getSessionReadBudget, resetSessionReadBudget, resetSessionReadBudgetForTests, setFirestoreReadTraceForTests, setPersistentPublicCache, setSessionCache, trackedGetDocs } from './src/services/firestoreReadBudget.ts';
-import { PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION } from './src/services/publicDirectory.ts';
+import { PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION, resetPublicDirectoryProjectionCacheForTests } from './src/services/publicDirectory.ts';
 
 const emulatorAddress = process.env.FIRESTORE_EMULATOR_HOST;
 if (!emulatorAddress) throw new Error('Run this test through the Firestore emulator; refusing to use a non-emulator database.');
@@ -140,6 +140,7 @@ async function run(): Promise<void> {
       rebuildId: 'student-account-test',
       members: []
     })));
+    resetPublicDirectoryProjectionCacheForTests();
     setFirestoreReadTraceForTests(true);
     resetSessionReadBudgetForTests();
     BetaStorage.setSessionDataScope(null);
