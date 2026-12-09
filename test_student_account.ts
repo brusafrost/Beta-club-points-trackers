@@ -117,6 +117,7 @@ async function run(): Promise<void> {
       rebuildId: 'partial-directory-test',
       memberCount: 0
     });
+    resetPublicDirectoryProjectionCacheForTests();
     const registrationWithPartialDirectory = await BetaStorage.registerMember(
       'Partial',
       'Directory',
