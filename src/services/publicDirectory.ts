@@ -60,6 +60,11 @@ export function assertPublicDirectoryDocumentSize(entries: PublicDirectoryEntry[
   return bytes;
 }
 
+/** Reset only the in-memory availability memo used by emulator tests. */
+export function resetPublicDirectoryProjectionCacheForTests(): void {
+  publicDirectoryProjectionUnavailable = false;
+}
+
 export async function syncPublicDirectoryMembers(
   database: Firestore,
   transaction: Transaction,
