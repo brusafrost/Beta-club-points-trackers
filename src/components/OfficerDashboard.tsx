@@ -195,12 +195,88 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     return () => {
       active = false;
     };
-  }, [onLoadOfficerPending]);
-
+  }, [onLoadOfficerPending]);  
+  // Fetch approved/rejected submission history automatically when a history-related
+  // section is opened. The existing 25-document page size and session cache remain.
   useEffect(() => {
-    if ((activeTab !== 'roster' && activeTab !== 'students') || members.length > 0) return;
-    void runReadAction(onLoadOfficerRosterPage);
-  }, [activeTab, members.length, onLoadOfficerRosterPage]);
+    if (!needsHistory || activeTab === 'students') return;
+    let active = true;
+
+    const loadCompleteHistory = async () => {
+      try {
+        let page = await onLoadOfficerHistory();
+        while (active && page.hasMore) {
+          page = await onLoadOfficerHistory();
+        }
+      } catch (error) {
+        if (active) setReadError(describeOfficerReadError(error));
+      }
+    };
+
+    void loadCompleteHistory();
+    return () => {
+      active = false;
+    };
+  }, [needsHistory, onLoadOfficerHistory]);
+
+  // Archive and audit pages are fetched only when the matching officer tab opens.
+  useEffect(() => {
+    const collectionName = activeTab === 'deleted'
+      ? 'deletedMembers'
+      : activeTab === 'audit'
+        ? 'auditLogs'
+        : null;
+    if (!collectionName) return;
+    let active = true;
+
+    const loadCompleteAdminList = async () => {
+      try {
+        let page = await onLoadOfficerAdminPage(collectionName);
+        while (active && page.hasMore) {
+          page = await onLoadOfficerAdminPage(collectionName);
+        }
+      } catch (error) {
+        if (active) setReadError(describeOfficerReadError(error));
+      }
+    };
+
+    void loadCompleteAdminList();
+    return () => {
+      active = false;
+    };
+  }, [activeTab, onLoadOfficerAdminPage]);
+
+  // The All Students matrix needs a complete roster for search, totals, and export.
+  // Fetch it only when that tab is opened, in the same bounded pages used elsewhere.
+  useEffect(() => {
+    if (activeTab !== 'students') return;
+    let active = true;
+
+    const loadCompleteRoster = async () => {
+      setReadError(null);
+      try {
+        let page = await onLoadOfficerRosterPage();
+        while (active && page.hasMore) {
+          page = await onLoadOfficerRosterPage();
+        }
+
+        // The matrix also calculates event totals from approved/rejected history.
+        // Load that after the roster so the 500-read local safeguard prioritizes
+        // a complete member list instead of racing two paginated datasets.
+        let historyPage = await onLoadOfficerHistory();
+        while (active && historyPage.hasMore) {
+          historyPage = await onLoadOfficerHistory();
+        }
+      } catch (error) {
+        if (active) setReadError(describeOfficerReadError(error));
+      }
+    };
+
+    void loadCompleteRoster();
+    return () => {
+      active = false;
+    };
+  }, [activeTab, onLoadOfficerRosterPage, onLoadOfficerHistory]);
 
   const meetingPointPreview = useMemo(() => {
     const membersByStudentId = new Map<string, Member[]>();
@@ -1034,28 +1110,10 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
         </div>
       </div>
 
-      {needsHistory && BetaStorage.hasMoreOfficerHistoricalSubmissions() && (
-        <div className="flex justify-center">
-          <button
-            type="button"
-            onClick={() => { void runReadAction(onLoadOfficerHistory); }}
-            className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50"
-          >
-            Load next historical submissions page
-          </button>
-        </div>
-      )}
       {activeTab === 'inbox' && inboxFilter === 'pending' && (
         <div className="flex justify-center">
           <button type="button" onClick={() => { void runReadAction(onLoadOfficerPending); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
             Refresh pending approvals (up to 25)
-          </button>
-        </div>
-      )}
-      {activeTab === 'students' && (
-        <div className="flex justify-center">
-          <button type="button" onClick={() => { void runReadAction(onLoadOfficerRosterPage); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
-            Load next roster page (up to 25)
           </button>
         </div>
       )}
@@ -1122,9 +1180,6 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
             <h2 className="text-lg font-bold text-zinc-900">Deleted Member Archive</h2>
             <p className="text-xs text-zinc-500 font-mono">Online backups available to every authorized officer.</p>
           </div>
-          <button type="button" onClick={() => { void runReadAction(() => onLoadOfficerAdminPage('deletedMembers')); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
-            Load next archive page (up to 25)
-          </button>
           {BetaStorage.getDeletedMembers().length === 0 ? (
             <p className="p-8 text-center text-xs text-zinc-500 font-mono border border-dashed border-zinc-200 rounded-xl">No deleted member backups.</p>
           ) : (
@@ -1169,9 +1224,6 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
             <h2 className="text-lg font-bold text-zinc-900">Officer Audit Log</h2>
             <p className="text-xs text-zinc-500 font-mono">Shared online history of roster, points, and review changes.</p>
           </div>
-          <button type="button" onClick={() => { void runReadAction(() => onLoadOfficerAdminPage('auditLogs')); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
-            Load next audit page (up to 25)
-          </button>
           <div className="space-y-2 max-h-[560px] overflow-y-auto">
             {BetaStorage.getAuditLogs().length === 0 ? <p className="p-8 text-center text-xs text-zinc-500 font-mono border border-dashed border-zinc-200 rounded-xl">No officer actions recorded yet.</p> : BetaStorage.getAuditLogs().map(log => (
               <div key={log.id} className="p-3 bg-zinc-50 border border-zinc-200 rounded-xl">

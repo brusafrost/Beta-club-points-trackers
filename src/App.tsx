@@ -29,6 +29,7 @@ export default function App() {
   const [studentDirectoryError, setStudentDirectoryError] = useState<string | null>(null);
   const [studentHistoryLoadError, setStudentHistoryLoadError] = useState<string | null>(null);
   const [isStudentHistoryLoading, setIsStudentHistoryLoading] = useState(false);
+  const [isOfficerAnalyticsDataLoading, setIsOfficerAnalyticsDataLoading] = useState(false);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [officers, setOfficers] = useState<Officer[]>([]);
   const [activeSection, setActiveSection] = useState<string>('dashboard');
@@ -99,26 +100,55 @@ export default function App() {
     return page;
   }, [refreshAllData]);
 
-  const loadOfficerHistory = useCallback(async () => {
-    try {
-      await loadOfficerHistoryPage();
-      refreshAllData();
-    } catch (error) {
-      setStorageError(error instanceof Error ? error.message : 'Could not load historical submissions.');
-    }
-  }, [loadOfficerHistoryPage, refreshAllData]);
-  const runOfficerRead = useCallback(async (action: () => Promise<unknown>) => {
-    try {
-      await action();
-    } catch (error) {
-      setStorageError(error instanceof Error ? error.message : 'Could not load the requested data.');
-    }
-  }, []);
-
   useEffect(() => {
     BetaStorage.setOnChange(refreshAllData);
     BetaStorage.setOnStorageError(setStorageError);
   }, [refreshAllData]);
+  // Tracker and analytics pages require complete datasets. Load their pages
+  // automatically only when an officer opens either section; storage reuses
+  // its short-lived session cache when the officer returns.
+  useEffect(() => {
+    if (!session?.isOfficer || (activeSection !== 'tracker' && activeSection !== 'analytics')) {
+      setIsOfficerAnalyticsDataLoading(false);
+      return;
+    }
+    let active = true;
+    setIsOfficerAnalyticsDataLoading(true);
+
+    const loadCompleteAnalyticsData = async () => {
+      try {
+        let rosterPage = await BetaStorage.loadOfficerRosterPage();
+        while (active && rosterPage.hasMore) {
+          rosterPage = await BetaStorage.loadOfficerRosterPage();
+        }
+
+        let historyPage = await BetaStorage.loadOfficerHistoricalSubmissions();
+        while (active && historyPage.hasMore) {
+          historyPage = await BetaStorage.loadOfficerHistoricalSubmissions();
+        }
+
+        let awardsPage = await BetaStorage.loadOfficerAdminPage('meetingPointAwards');
+        while (active && awardsPage.hasMore) {
+          awardsPage = await BetaStorage.loadOfficerAdminPage('meetingPointAwards');
+        }
+
+        await BetaStorage.loadOfficerCatalogs();
+        if (active) refreshAllData();
+      } catch (error) {
+        if (active) {
+          setStorageError(error instanceof Error ? error.message : 'Could not load complete tracker data.');
+        }
+      } finally {
+        if (active) setIsOfficerAnalyticsDataLoading(false);
+      }
+    };
+
+    void loadCompleteAnalyticsData();
+    return () => {
+      active = false;
+    };
+  }, [session, activeSection, refreshAllData]);
+
 
   useEffect(() => {
     if (!session || session.isOfficer || activeSection !== 'roster') return;
@@ -203,13 +233,9 @@ export default function App() {
 
         {/* Main Content Area */}
         <main className="flex-1">
-          {session.isOfficer && (activeSection === 'tracker' || activeSection === 'analytics') && (
-            <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
-              <span>Analytics uses explicitly loaded pages only (up to 25 documents per request; 500-read local officer safeguard per tab, not a Firebase billing quota).</span>
-              <button type="button" onClick={() => { void runOfficerRead(loadOfficerRosterPage); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load roster page</button>
-              <button type="button" onClick={() => { void runOfficerRead(loadOfficerHistory); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load history page</button>
-              <button type="button" onClick={() => { void runOfficerRead(() => loadOfficerAdminPage('meetingPointAwards')); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load award page</button>
-              <button type="button" onClick={() => { void runOfficerRead(loadOfficerCatalogs); }} className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold">Load catalogs</button>
+          {session.isOfficer && (activeSection === 'tracker' || activeSection === 'analytics') && isOfficerAnalyticsDataLoading && (
+            <div role="status" aria-live="polite" className="mb-4 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-600">
+              Loading the complete tracker data automatically…
             </div>
           )}
           

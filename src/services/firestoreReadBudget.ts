@@ -13,6 +13,7 @@ const STUDENT_SESSION_READ_LIMIT = 40;
 const OFFICER_SESSION_READ_LIMIT = 500;
 const SESSION_STATE_KEY = 'betaclub_firestore_read_budget_v1';
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const PUBLIC_CACHE_TTL_MS = 60 * 60 * 1000;
 
 interface ReadBudgetState {
   sessionId: string;
@@ -285,6 +286,59 @@ export function setSessionCache<T>(key: string, value: T): void {
     sessionStorage.setItem(cacheKey, JSON.stringify(cached));
   } catch (error) {
     console.warn(`Could not cache data for ${key}:`, error);
+  }
+}
+
+/**
+ * Durable cache for non-sensitive public reference data only (for example,
+ * the public event/category catalog). Do not store student profiles, history,
+ * submissions, or officer credentials in this cache.
+ */
+export function getPersistentPublicCache<T>(key: string): T | null {
+  if (typeof localStorage === 'undefined') return null;
+  const cacheKey = `betaclub_public_cache_v1_${key}`;
+  try {
+    const stored = localStorage.getItem(cacheKey);
+    if (!stored) return null;
+    const cached = JSON.parse(stored) as CachedValue<T>;
+    if (
+      !Number.isFinite(cached.savedAt)
+      || Date.now() - cached.savedAt >= PUBLIC_CACHE_TTL_MS
+    ) {
+      localStorage.removeItem(cacheKey);
+      return null;
+    }
+    traceRead({
+      file: 'firestoreReadBudget.ts',
+      functionName: 'getPersistentPublicCache',
+      collection: key,
+      maximum: 0
+    }, 0, 'app', 0);
+    return cached.value;
+  } catch (error) {
+    console.warn(`Could not read public cache for ${key}:`, error);
+    return null;
+  }
+}
+
+export function setPersistentPublicCache<T>(key: string, value: T): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(
+      `betaclub_public_cache_v1_${key}`,
+      JSON.stringify({ savedAt: Date.now(), value } satisfies CachedValue<T>)
+    );
+  } catch (error) {
+    console.warn(`Could not save public cache for ${key}:`, error);
+  }
+}
+
+export function clearPersistentPublicCache(key: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.removeItem(`betaclub_public_cache_v1_${key}`);
+  } catch (error) {
+    console.warn(`Could not clear public cache for ${key}:`, error);
   }
 }
 

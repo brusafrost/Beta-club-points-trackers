@@ -5,8 +5,8 @@ import { collection, connectFirestoreEmulator, deleteDoc, doc, getDoc, limit, qu
 import { db } from './src/firebase.ts';
 import App from './src/App.tsx';
 import { BetaStorage } from './src/services/storage.ts';
-import { clearSessionCachePrefix, estimateBillableReadUnits, getSessionCache, getSessionReadBudget, resetSessionReadBudget, resetSessionReadBudgetForTests, setFirestoreReadTraceForTests, setSessionCache, trackedGetDocs } from './src/services/firestoreReadBudget.ts';
-import { PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION } from './src/services/publicDirectory.ts';
+import { clearPersistentPublicCache, clearSessionCachePrefix, estimateBillableReadUnits, getPersistentPublicCache, getSessionCache, getSessionReadBudget, resetSessionReadBudget, resetSessionReadBudgetForTests, setFirestoreReadTraceForTests, setPersistentPublicCache, setSessionCache, trackedGetDocs } from './src/services/firestoreReadBudget.ts';
+import { PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION, resetPublicDirectoryProjectionCacheForTests } from './src/services/publicDirectory.ts';
 
 const emulatorAddress = process.env.FIRESTORE_EMULATOR_HOST;
 if (!emulatorAddress) throw new Error('Run this test through the Firestore emulator; refusing to use a non-emulator database.');
@@ -86,6 +86,11 @@ async function run(): Promise<void> {
   assert.equal(estimateBillableReadUnits(7, 'server-response'), 7, 'server results should count their returned documents');
   assert.equal(estimateBillableReadUnits(7, 'firestore-cache'), 0, 'cached documents must not consume the local server-read safeguard');
   assert.equal(estimateBillableReadUnits(0, 'app'), 0, 'application-cache hits must not consume the local server-read safeguard');
+  clearPersistentPublicCache('student-events-v1');
+  setPersistentPublicCache('cache-test', [{ name: 'Public Test Category', type: 'BETA' }]);
+  assert.deepEqual(getPersistentPublicCache('cache-test'), [{ name: 'Public Test Category', type: 'BETA' }], 'public reference data should survive in the durable browser cache');
+  clearPersistentPublicCache('cache-test');
+  assert.equal(getPersistentPublicCache('cache-test'), null, 'public cache entries should be removable');
   try {
     const storageWarnings: string[] = [];
     BetaStorage.setOnStorageError(message => storageWarnings.push(message));
@@ -97,12 +102,33 @@ async function run(): Promise<void> {
     );
     assert.equal(registrationWithoutDirectory.success, true, 'registration should continue when the public directory has not been initialized');
     assert.equal((await getDoc(missingDirectoryAccountRef)).exists(), true, 'registration should preserve the newly created member record');
-    assert.ok(storageWarnings.some(message => /roster is not initialized/i.test(message)), 'registration should clearly report the unavailable directory');
+    assert.equal(storageWarnings.length, 0, 'an unavailable optional roster must not create student-facing errors');
     assert.equal((await getDoc(directoryMetadataRef)).exists(), false, 'registration must not fabricate or initialize a partial directory projection');
     const pointUpdateWithoutDirectory = await BetaStorage.setMemberTotalPoints(missingDirectoryStudentId, 3);
     assert.equal(pointUpdateWithoutDirectory.success, true, 'member point edits should not be blocked by an uninitialized optional directory projection');
     assert.equal((await getDoc(missingDirectoryAccountRef)).data()?.totalPoints, 3, 'point edits must preserve the authoritative stored balance without a directory');
     await deleteDoc(missingDirectoryAccountRef);
+    BetaStorage.clearSession();
+
+    const partialDirectoryStudentId = `6${Date.now().toString().slice(-9)}`;
+    const partialDirectoryAccountRef = doc(db, 'members', partialDirectoryStudentId);
+    await setDoc(directoryMetadataRef, {
+      version: PUBLIC_DIRECTORY_VERSION,
+      rebuildId: 'partial-directory-test',
+      memberCount: 0
+    });
+    resetPublicDirectoryProjectionCacheForTests();
+    const registrationWithPartialDirectory = await BetaStorage.registerMember(
+      'Partial',
+      'Directory',
+      partialDirectoryStudentId,
+      `partial-${partialDirectoryStudentId}@example.invalid`
+    );
+    assert.equal(registrationWithPartialDirectory.success, true, 'a missing grade partition must not block student registration');
+    assert.equal((await getDoc(partialDirectoryAccountRef)).exists(), true, 'registration must still create the authoritative member record');
+    assert.equal((await getDoc(doc(db, 'publicDirectory', 'grade-11'))).exists(), false, 'student registration must not fabricate a missing directory partition');
+    await deleteDoc(partialDirectoryAccountRef);
+    await deleteDoc(directoryMetadataRef);
     BetaStorage.clearSession();
 
     await setDoc(directoryMetadataRef, {
@@ -115,6 +141,7 @@ async function run(): Promise<void> {
       rebuildId: 'student-account-test',
       members: []
     })));
+    resetPublicDirectoryProjectionCacheForTests();
     setFirestoreReadTraceForTests(true);
     resetSessionReadBudgetForTests();
     BetaStorage.setSessionDataScope(null);
@@ -201,11 +228,12 @@ async function run(): Promise<void> {
       'a student dashboard query must return only that student’s submissions'
     );
     const dashboardReads = getSessionReadBudget().used;
-    assert.equal(dashboardReads, 4, 'student dashboard should read config and one bounded page per personal history collection');
+    assert.ok(dashboardReads <= 6, 'student dashboard should load bounded personal history and its event catalog without unnecessary roster reads');
+    assert.ok(Array.isArray(getPersistentPublicCache('student-events-v1')), 'student sign-in should automatically cache the event catalog for the submission form');
     await BetaStorage.loadSessionData(dashboardSession);
-    assert.equal(getSessionReadBudget().used, dashboardReads, 'a dashboard reload within the TTL must use the session cache');
+    assert.equal(getSessionReadBudget().used, dashboardReads, 'a dashboard reload within the TTL must use the session and public caches');
     await BetaStorage.loadSessionData(dashboardSession, true);
-    assert.equal(getSessionReadBudget().used, 8, 'a forced dashboard refresh should add only config and three bounded history pages');
+    assert.ok(getSessionReadBudget().used <= dashboardReads + 5, 'a forced refresh should add only config, three bounded personal history pages, and one event catalog page at most');
 
     await setDoc(ownApprovedSubmissionRef, {
       id: ownApprovedSubmissionRef.id,

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Member, AppConfig } from '../types';
 import { BetaStorage } from '../services/storage';
 import { getUniqueMembers } from '../utils/memberDeduplicator';
@@ -50,7 +50,6 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
   const [sortField, setSortField] = useState<'name' | 'points' | 'grade' | 'id'>('name');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
   const [page, setPage] = useState<number>(1);
-  const [hasMoreRecords, setHasMoreRecords] = useState<boolean>(isOfficer);
   const [loadingMoreRecords, setLoadingMoreRecords] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const pageSize = 25;
@@ -182,19 +181,35 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
 
   const hasActiveFilters = search.trim() !== '' || gradeFilter !== 'ALL' || statusFilter !== 'ALL';
 
-  const loadMoreRecords = async () => {
-    if (!onLoadMore || loadingMoreRecords) return;
-    setLoadingMoreRecords(true);
-    setLoadError(null);
-    try {
-      const result = await onLoadMore();
-      setHasMoreRecords(result.hasMore);
-    } catch (error) {
-      setLoadError(error instanceof Error ? error.message : 'Could not load more roster records.');
-    } finally {
-      setLoadingMoreRecords(false);
-    }
-  };
+  // Load the full officer roster in bounded Firestore pages when this view opens.
+  // The storage layer reuses its session cache, so revisiting this view does not
+  // repeat pages that were already fetched.
+  useEffect(() => {
+    if (!isOfficer || !onLoadMore) return;
+    let active = true;
+
+    const loadRemainingRoster = async () => {
+      setLoadingMoreRecords(true);
+      setLoadError(null);
+      try {
+        let page = await onLoadMore();
+        while (active && page.hasMore) {
+          page = await onLoadMore();
+        }
+      } catch (error) {
+        if (active) {
+          setLoadError(error instanceof Error ? error.message : 'Could not load the complete roster.');
+        }
+      } finally {
+        if (active) setLoadingMoreRecords(false);
+      }
+    };
+
+    void loadRemainingRoster();
+    return () => {
+      active = false;
+    };
+  }, [isOfficer, onLoadMore]);
 
   const resetAllFilters = () => {
     setSearch('');
@@ -879,15 +894,10 @@ export const MemberRoster: React.FC<MemberRosterProps> = ({
             )}
           </div>
           <div className="flex items-center gap-1.5">
-            {isOfficer && onLoadMore && hasMoreRecords && (
-              <button
-                type="button"
-                onClick={() => { void loadMoreRecords(); }}
-                disabled={loadingMoreRecords}
-                className="px-3 py-1.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 disabled:opacity-40"
-              >
-                {loadingMoreRecords ? 'Loading…' : members.length ? 'Load 25 more' : 'Load roster'}
-              </button>
+            {isOfficer && loadingMoreRecords && (
+              <span role="status" aria-live="polite" className="pr-2 text-zinc-500">
+                Loading complete roster…
+              </span>
             )}
             <button
               type="button"
