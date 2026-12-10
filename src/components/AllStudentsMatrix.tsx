@@ -12,9 +12,6 @@ interface Props {
   oldTranscriptEntries?: OldTranscriptEntry[];
   isOfficer?: boolean;
   viewerMemberId?: string;
-  hasMoreMembers?: boolean;
-  isLoadingMoreMembers?: boolean;
-  onLoadMoreMembers?: () => void;
 }
 
 export const AllStudentsMatrix: React.FC<Props> = ({
@@ -25,9 +22,6 @@ export const AllStudentsMatrix: React.FC<Props> = ({
   oldTranscriptEntries,
   isOfficer = false,
   viewerMemberId,
-  hasMoreMembers = false,
-  isLoadingMoreMembers = false,
-  onLoadMoreMembers
 }) => {
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
@@ -226,17 +220,7 @@ export const AllStudentsMatrix: React.FC<Props> = ({
           </>
         ) : (
           <>
-            <div>Showing {sorted.length} loaded students{hasMoreMembers ? ' — more available' : ''}</div>
-            {hasMoreMembers && (
-              <button
-                type="button"
-                onClick={onLoadMoreMembers}
-                disabled={isLoadingMoreMembers}
-                className="px-3 py-1.5 rounded-lg border bg-white disabled:opacity-50"
-              >
-                {isLoadingMoreMembers ? 'Loading…' : 'Load 25 more'}
-              </button>
-            )}
+            <div>Showing {sorted.length} students</div>
           </>
         )}
       </div>
