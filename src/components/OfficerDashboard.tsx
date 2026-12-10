@@ -199,7 +199,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   // Fetch approved/rejected submission history automatically when a history-related
   // section is opened. The existing 25-document page size and session cache remain.
   useEffect(() => {
-    if (!needsHistory) return;
+    if (!needsHistory || activeTab === 'students') return;
     let active = true;
 
     const loadCompleteHistory = async () => {
@@ -259,6 +259,14 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
         while (active && page.hasMore) {
           page = await onLoadOfficerRosterPage();
         }
+
+        // The matrix also calculates event totals from approved/rejected history.
+        // Load that after the roster so the 500-read local safeguard prioritizes
+        // a complete member list instead of racing two paginated datasets.
+        let historyPage = await onLoadOfficerHistory();
+        while (active && historyPage.hasMore) {
+          historyPage = await onLoadOfficerHistory();
+        }
       } catch (error) {
         if (active) setReadError(describeOfficerReadError(error));
       }
@@ -268,7 +276,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     return () => {
       active = false;
     };
-  }, [activeTab, onLoadOfficerRosterPage]);
+  }, [activeTab, onLoadOfficerRosterPage, onLoadOfficerHistory]);
 
   const meetingPointPreview = useMemo(() => {
     const membersByStudentId = new Map<string, Member[]>();
