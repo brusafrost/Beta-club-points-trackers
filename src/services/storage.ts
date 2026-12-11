@@ -82,6 +82,7 @@ const inFlightReads = {
   catalogs: new Map<string, Promise<void>>(),
   adminPages: new Map<string, Promise<PageLoadResult>>(),
   studentHistoryPages: new Map<string, Promise<void>>(),
+  memberHistory: new Map<string, Promise<void>>(),
   studentDirectories: new Map<string, Promise<PublicDirectoryEntry[]>>(),
   studentEvents: new Map<string, Promise<EventItem[]>>()
 };
@@ -800,6 +801,102 @@ export class BetaStorage {
     });
     return officerHistoricalSubmissionsPromise;
   }
+  /** Load only the selected member's transcript instead of downloading the chapter-wide history. */
+  public static loadOfficerMemberHistory(member: Member): Promise<void> {
+    const cacheKey = `officer-member-history-${member.id}`;
+    return coalesceInFlight(inFlightReads.memberHistory, member.id, async () => {
+      const cached = getSessionCache<{
+        submissions: Submission[];
+        awards: MeetingPointAward[];
+        oldEntries: OldTranscriptEntry[];
+      }>(cacheKey);
+      if (cached) {
+        localSubmissions = mergeById(localSubmissions, cached.submissions);
+        localMeetingPointAwards = mergeById(localMeetingPointAwards, cached.awards);
+        localOldTranscriptEntries = mergeById(localOldTranscriptEntries, cached.oldEntries);
+        triggerChange();
+        return;
+      }
+
+      const pageLimit = 100;
+      const submissionFilters = [];
+      if (member.studentId?.trim()) submissionFilters.push(where('studentId', '==', member.studentId.trim()));
+      if (member.email?.trim()) submissionFilters.push(where('studentEmail', '==', member.email.trim().toLowerCase()));
+      if (!submissionFilters.length) throw new Error('This member is missing the identifiers needed to load a transcript.');
+
+      const submissionQuery = query(
+        collection(db, 'submissions'),
+        or(...submissionFilters),
+        orderBy(documentId(), 'desc'),
+        limit(pageLimit)
+      );
+      const awardsQuery = query(
+        collection(db, 'meetingPointAwards'),
+        where('memberId', '==', member.id),
+        orderBy(documentId(), 'desc'),
+        limit(pageLimit)
+      );
+      const oldEntriesQuery = query(
+        collection(db, 'oldTranscriptEntries'),
+        where('memberId', '==', member.id),
+        orderBy(documentId(), 'desc'),
+        limit(pageLimit)
+      );
+
+      const [submissionSnapshot, awardsSnapshot, oldEntriesSnapshot] = await Promise.all([
+        trackedGetDocs(submissionQuery, {
+          file: 'storage.ts',
+          functionName: 'loadOfficerMemberHistory:submissions',
+          collection: 'submissions',
+          maximum: pageLimit
+        }),
+        trackedGetDocs(awardsQuery, {
+          file: 'storage.ts',
+          functionName: 'loadOfficerMemberHistory:meetingPointAwards',
+          collection: 'meetingPointAwards',
+          maximum: pageLimit
+        }),
+        trackedGetDocs(oldEntriesQuery, {
+          file: 'storage.ts',
+          functionName: 'loadOfficerMemberHistory:oldTranscriptEntries',
+          collection: 'oldTranscriptEntries',
+          maximum: pageLimit
+        })
+      ]);
+
+      const memberSubmissions = submissionSnapshot.docs.map(document => ({
+        ...(document.data() as Submission),
+        id: document.id
+      }));
+      const memberAwards = awardsSnapshot.docs.map(document => ({
+        ...(document.data() as MeetingPointAward),
+        id: document.id
+      }));
+      const oldEntries = oldEntriesSnapshot.docs.map(document => ({
+        ...(document.data() as OldTranscriptEntry),
+        id: document.id
+      }));
+
+      localSubmissions = mergeById(localSubmissions, memberSubmissions);
+      localMeetingPointAwards = mergeById(localMeetingPointAwards, memberAwards);
+      localOldTranscriptEntries = mergeById(localOldTranscriptEntries, oldEntries);
+      setSessionCache(cacheKey, {
+        submissions: memberSubmissions,
+        awards: memberAwards,
+        oldEntries
+      });
+      triggerChange();
+
+      if (
+        submissionSnapshot.size === pageLimit
+        || awardsSnapshot.size === pageLimit
+        || oldEntriesSnapshot.size === pageLimit
+      ) {
+        console.warn('A selected-member transcript reached the 100-record query cap; additional pagination may be needed for this unusually large history.');
+      }
+    });
+  }
+
   public static hasMoreOfficerHistoricalSubmissions(): boolean {
     return officerHistoricalSubmissionsHasMore;
   }
