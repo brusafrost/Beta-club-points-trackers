@@ -824,12 +824,19 @@ export class BetaStorage {
       if (member.email?.trim()) submissionFilters.push(where('studentEmail', '==', member.email.trim().toLowerCase()));
       if (!submissionFilters.length) throw new Error('This member is missing the identifiers needed to load a transcript.');
 
-      const submissionQuery = query(
-        collection(db, 'submissions'),
-        or(...submissionFilters),
-        orderBy(documentId(), 'desc'),
-        limit(pageLimit)
-      );
+      const submissionQuery = submissionFilters.length === 1
+        ? query(
+            collection(db, 'submissions'),
+            submissionFilters[0],
+            orderBy(documentId(), 'desc'),
+            limit(pageLimit)
+          )
+        : query(
+            collection(db, 'submissions'),
+            or(...submissionFilters),
+            orderBy(documentId(), 'desc'),
+            limit(pageLimit)
+          );
       const awardsQuery = query(
         collection(db, 'meetingPointAwards'),
         where('memberId', '==', member.id),
