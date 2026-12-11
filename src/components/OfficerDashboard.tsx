@@ -64,6 +64,7 @@ interface OfficerDashboardProps {
   onRefresh: () => void;
   onViewProof: (sub: Submission) => void;
   onViewMemberHistory?: (member: Member) => void;
+  onLoadMemberHistory: (member: Member) => Promise<void>;
   onLoadOfficerHistory: () => Promise<{ hasMore: boolean; loaded: number }>;
   onLoadOfficerPending: () => Promise<{ hasMore: boolean; loaded: number }>;
   onLoadOfficerRosterPage: () => Promise<{ members: Member[]; hasMore: boolean }>;
@@ -81,6 +82,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   onRefresh,
   onViewProof,
   onViewMemberHistory,
+  onLoadMemberHistory,
   onLoadOfficerHistory,
   onLoadOfficerPending,
   onLoadOfficerRosterPage,
@@ -196,28 +198,23 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       active = false;
     };
   }, [onLoadOfficerPending]);  
-  // Fetch approved/rejected submission history automatically when a history-related
-  // section is opened. The existing 25-document page size and session cache remain.
+  // History views load only the selected student's transcript. Other history
+  // filters begin with one bounded page rather than downloading the entire chapter.
   useEffect(() => {
+    if (activeTab === 'history' && selectedStudent) {
+      let active = true;
+      void onLoadMemberHistory(selectedStudent).catch(error => {
+        if (active) setReadError(describeOfficerReadError(error));
+      });
+      return () => { active = false; };
+    }
     if (!needsHistory || activeTab === 'students') return;
     let active = true;
-
-    const loadCompleteHistory = async () => {
-      try {
-        let page = await onLoadOfficerHistory();
-        while (active && page.hasMore) {
-          page = await onLoadOfficerHistory();
-        }
-      } catch (error) {
-        if (active) setReadError(describeOfficerReadError(error));
-      }
-    };
-
-    void loadCompleteHistory();
-    return () => {
-      active = false;
-    };
-  }, [needsHistory, onLoadOfficerHistory]);
+    void onLoadOfficerHistory().catch(error => {
+      if (active) setReadError(describeOfficerReadError(error));
+    });
+    return () => { active = false; };
+  }, [needsHistory, activeTab, selectedStudent?.id, onLoadMemberHistory, onLoadOfficerHistory]);
 
   // Archive and audit pages are fetched only when the matching officer tab opens.
   useEffect(() => {
@@ -260,13 +257,6 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
           page = await onLoadOfficerRosterPage();
         }
 
-        // The matrix also calculates event totals from approved/rejected history.
-        // Load that after the roster so the 500-read local safeguard prioritizes
-        // a complete member list instead of racing two paginated datasets.
-        let historyPage = await onLoadOfficerHistory();
-        while (active && historyPage.hasMore) {
-          historyPage = await onLoadOfficerHistory();
-        }
       } catch (error) {
         if (active) setReadError(describeOfficerReadError(error));
       }
