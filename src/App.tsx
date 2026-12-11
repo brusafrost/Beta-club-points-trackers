@@ -82,6 +82,11 @@ export default function App() {
     return page;
   }, []);
 
+  const loadOfficerMemberHistory = useCallback(
+    (member: Member) => BetaStorage.loadOfficerMemberHistory(member),
+    []
+  );
+
   const openMemberHistory = useCallback(async (member: Member) => {
     setSelectedHistoryMember(member);
     setIsSelectedHistoryLoading(true);
@@ -343,6 +348,7 @@ export default function App() {
               onRefresh={refreshAllData}
               onViewProof={setSelectedProofSub}
               onViewMemberHistory={openMemberHistory}
+              onLoadMemberHistory={loadOfficerMemberHistory}
               onLoadOfficerHistory={loadOfficerHistoryPage}
               onLoadOfficerPending={loadOfficerPending}
               onLoadOfficerRosterPage={loadOfficerRosterPage}
