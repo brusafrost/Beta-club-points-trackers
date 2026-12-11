@@ -1276,6 +1276,7 @@ export class BetaStorage {
       localMembers = localMembers.map(member => updatedById.get(member.id) || member);
       applyLocalPublicDirectoryChanges(previousMembers, updatedMembers);
       localMeetingPointAwards = [...result.awards, ...localMeetingPointAwards];
+      clearSessionCachePrefix('officer-member-history-');
       clearSessionCachePrefix('officer-roster-');
       uniqueMembers.forEach(member => clearSessionCache(`student-dashboard-${member.id}`));
       triggerChange();
@@ -1914,6 +1915,7 @@ export class BetaStorage {
 
     if (saved > 0) {
       await batch.commit();
+      clearSessionCachePrefix('officer-member-history-');
     }
 
     return {
