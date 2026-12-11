@@ -157,6 +157,7 @@ function upsertLocalSubmission(submission: Submission): void {
   if (member) clearSessionCache(`student-dashboard-${member.id}`);
   clearSessionCachePrefix('officer-pending-');
   clearSessionCachePrefix('officer-history-');
+  clearSessionCachePrefix('officer-member-history-');
   localSubmissions = [
     ...localSubmissions.filter(existing => existing.id !== submission.id),
     submission
@@ -179,6 +180,7 @@ function removeLocalSubmission(submissionId: string): void {
   }
   clearSessionCachePrefix('officer-pending-');
   clearSessionCachePrefix('officer-history-');
+  clearSessionCachePrefix('officer-member-history-');
   localSubmissions = localSubmissions.filter(submission => submission.id !== submissionId);
   officerHistoricalSubmissions = officerHistoricalSubmissions.filter(submission => submission.id !== submissionId);
   triggerChange();
