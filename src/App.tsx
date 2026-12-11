@@ -35,6 +35,7 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<string>('dashboard');
   const [selectedProofSub, setSelectedProofSub] = useState<Submission | null>(null);
   const [selectedHistoryMember, setSelectedHistoryMember] = useState<Member | null>(null);
+  const [isSelectedHistoryLoading, setIsSelectedHistoryLoading] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   
 
@@ -80,6 +81,19 @@ export default function App() {
     setMembers(BetaStorage.getMembers());
     return page;
   }, []);
+
+  const openMemberHistory = useCallback(async (member: Member) => {
+    setSelectedHistoryMember(member);
+    setIsSelectedHistoryLoading(true);
+    try {
+      await BetaStorage.loadOfficerMemberHistory(member);
+      refreshAllData();
+    } catch (error) {
+      setStorageError(error instanceof Error ? error.message : 'Could not load this member transcript.');
+    } finally {
+      setIsSelectedHistoryLoading(false);
+    }
+  }, [refreshAllData]);
 
   const loadOfficerPending = useCallback(async () => {
     const page = await BetaStorage.loadOfficerPendingSubmissions();
@@ -281,7 +295,7 @@ export default function App() {
               config={config}
               isOfficer={session.isOfficer}
               onRefresh={refreshAllData}
-              onViewHistory={setSelectedHistoryMember}
+              onViewHistory={openMemberHistory}
               onLoadMore={loadOfficerRosterPage}
             />
           )}
@@ -328,7 +342,7 @@ export default function App() {
               config={config}
               onRefresh={refreshAllData}
               onViewProof={setSelectedProofSub}
-              onViewMemberHistory={setSelectedHistoryMember}
+              onViewMemberHistory={openMemberHistory}
               onLoadOfficerHistory={loadOfficerHistoryPage}
               onLoadOfficerPending={loadOfficerPending}
               onLoadOfficerRosterPage={loadOfficerRosterPage}
@@ -375,6 +389,7 @@ export default function App() {
           events={events}
           config={config}
           isOpen={Boolean(selectedHistoryMember)}
+          isLoading={isSelectedHistoryLoading}
           onClose={() => setSelectedHistoryMember(null)}
           onViewProof={setSelectedProofSub}
         />
