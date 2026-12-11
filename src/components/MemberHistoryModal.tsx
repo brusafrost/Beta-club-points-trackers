@@ -37,8 +37,6 @@ export const MemberHistoryModal: React.FC<MemberHistoryModalProps> = ({
 
   const cap = config.pointCap || 40;
 
-  const transcriptLoadingNotice = isLoading ? 'Loading this member’s complete transcript…' : null;
-
   const memberSubs = useMemo(() => {
     return submissions
       .filter(submission => submissionBelongsToMember(submission, member))
@@ -185,8 +183,7 @@ export const MemberHistoryModal: React.FC<MemberHistoryModalProps> = ({
   };
 
   return (
-    <div role="status" aria-live="polite" className="sr-only">{transcriptLoadingNotice}</div>
-      <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-in fade-in duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs animate-in fade-in duration-150">
       <div 
         className="bg-white text-zinc-900 rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-xl border border-zinc-200 overflow-hidden"
         onClick={e => e.stopPropagation()}
@@ -212,6 +209,7 @@ export const MemberHistoryModal: React.FC<MemberHistoryModalProps> = ({
               <p className="text-[11px] text-zinc-400 font-mono mt-0.5">
                 {member.email} &bull; {member.studentId || 'ID Pending'}
               </p>
+              {isLoading && <p role="status" aria-live="polite" className="text-[10px] text-zinc-300 mt-1">Loading this member’s transcript…</p>}
             </div>
           </div>
 
