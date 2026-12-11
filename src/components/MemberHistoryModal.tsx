@@ -15,6 +15,7 @@ interface MemberHistoryModalProps {
   events: EventItem[];
   config: AppConfig;
   isOpen: boolean;
+  isLoading?: boolean;
   onClose: () => void;
   onViewProof?: (sub: Submission) => void;
 }
@@ -26,6 +27,7 @@ export const MemberHistoryModal: React.FC<MemberHistoryModalProps> = ({
   events,
   config,
   isOpen,
+  isLoading = false,
   onClose,
   onViewProof
 }) => {
@@ -207,6 +209,7 @@ export const MemberHistoryModal: React.FC<MemberHistoryModalProps> = ({
               <p className="text-[11px] text-zinc-400 font-mono mt-0.5">
                 {member.email} &bull; {member.studentId || 'ID Pending'}
               </p>
+              {isLoading && <p role="status" aria-live="polite" className="text-[10px] text-zinc-300 mt-1">Loading this member’s transcript…</p>}
             </div>
           </div>
 

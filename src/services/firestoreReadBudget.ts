@@ -10,7 +10,7 @@ import {
 
 // These are best-effort browser-side safeguards, not Firebase quota limits or security rules.
 const STUDENT_SESSION_READ_LIMIT = 40;
-const OFFICER_SESSION_READ_LIMIT = 500;
+const OFFICER_SESSION_READ_LIMIT = 1000;
 const SESSION_STATE_KEY = 'betaclub_firestore_read_budget_v1';
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const PUBLIC_CACHE_TTL_MS = 60 * 60 * 1000;
