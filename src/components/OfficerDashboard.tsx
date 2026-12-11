@@ -198,23 +198,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       active = false;
     };
   }, [onLoadOfficerPending]);  
-  // History views load only the selected student's transcript. Other history
-  // filters begin with one bounded page rather than downloading the entire chapter.
-  useEffect(() => {
-    if (activeTab === 'history' && selectedStudent) {
-      let active = true;
-      void onLoadMemberHistory(selectedStudent).catch(error => {
-        if (active) setReadError(describeOfficerReadError(error));
-      });
-      return () => { active = false; };
-    }
-    if (!needsHistory || activeTab === 'students') return;
-    let active = true;
-    void onLoadOfficerHistory().catch(error => {
-      if (active) setReadError(describeOfficerReadError(error));
-    });
-    return () => { active = false; };
-  }, [needsHistory, activeTab, selectedStudent?.id, onLoadMemberHistory, onLoadOfficerHistory]);
+
 
   // Archive and audit pages are fetched only when the matching officer tab opens.
   useEffect(() => {
@@ -375,6 +359,24 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     }
     return list;
   }, [submissions, selectedStudent, historyStatusFilter]);
+  // History views load only the selected student's transcript. Other history
+  // filters begin with one bounded page rather than downloading the entire chapter.
+  useEffect(() => {
+    if (activeTab === 'history' && selectedStudent) {
+      let active = true;
+      void onLoadMemberHistory(selectedStudent).catch(error => {
+        if (active) setReadError(describeOfficerReadError(error));
+      });
+      return () => { active = false; };
+    }
+    if (!needsHistory || activeTab === 'students') return;
+    let active = true;
+    void onLoadOfficerHistory().catch(error => {
+      if (active) setReadError(describeOfficerReadError(error));
+    });
+    return () => { active = false; };
+  }, [needsHistory, activeTab, selectedStudent?.id, onLoadMemberHistory, onLoadOfficerHistory]);
+
   const selectedStudentApprovedPoints = submissions
     .filter(submission => submission.status === 'Approved' && selectedStudent && submissionBelongsToMember(submission, selectedStudent))
     .reduce((sum, submission) => sum + (submission.points || 0), 0);
