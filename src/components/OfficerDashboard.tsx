@@ -230,7 +230,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   // The All Students matrix needs a complete roster for search, totals, and export.
   // Fetch it only when that tab is opened, in the same bounded pages used elsewhere.
   useEffect(() => {
-    if (activeTab !== 'students') return;
+    if (activeTab !== 'students' && activeTab !== 'history') return;
     let active = true;
 
     const loadCompleteRoster = async () => {
@@ -362,7 +362,8 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   // History views load only the selected student's transcript. Other history
   // filters begin with one bounded page rather than downloading the entire chapter.
   useEffect(() => {
-    if (activeTab === 'history' && selectedStudent) {
+    if (activeTab === 'history') {
+      if (!selectedStudent) return;
       let active = true;
       void onLoadMemberHistory(selectedStudent).catch(error => {
         if (active) setReadError(describeOfficerReadError(error));
