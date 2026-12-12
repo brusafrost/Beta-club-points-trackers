@@ -3,8 +3,6 @@
 -- All writes are intentionally withheld from browser roles. The application must use
 -- authenticated Edge Functions / trusted server endpoints for privileged mutations.
 
-begin;
-
 create schema if not exists private;
 revoke all on schema private from public, anon, authenticated;
 grant usage on schema private to authenticated;
@@ -352,8 +350,6 @@ create policy beta_proof_read_own_or_officer
       )
     )
   );
-
-commit;
 
 -- Verification checklist (run after applying in a disposable staging project):
 -- 1. anon cannot select any table or read proof objects.
