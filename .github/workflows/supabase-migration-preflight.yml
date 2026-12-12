@@ -1,0 +1,21 @@
+name: Supabase migration preflight self-test
+
+on:
+  push:
+    branches: [migration/supabase-readiness]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  preflight-self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run synthetic repeatability and preservation checks
+        run: node scripts/supabase-migration-preflight.mjs --self-test
