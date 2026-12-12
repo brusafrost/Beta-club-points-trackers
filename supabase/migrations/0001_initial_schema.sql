@@ -29,6 +29,17 @@ create table private.member_auth_links (
   created_at timestamptz not null default now()
 );
 
+create table private.migration_runs (
+  id uuid primary key default gen_random_uuid(),
+  source_project text not null,
+  source_database text not null,
+  started_at timestamptz not null default now(),
+  completed_at timestamptz,
+  status text not null check (status in ('planned', 'running', 'verified', 'failed')),
+  manifest_sha256 text,
+  notes text
+);
+
 -- Per-source-document hashes support a record-by-record reconciliation without
 -- placing student payloads in the manifest. Source document IDs remain private.
 create table private.source_document_manifest (
@@ -243,16 +254,6 @@ create index directory_entries_rank_idx
   on public.directory_entries(total_points desc, display_name);
 
 -- A private ledger stores migration execution metadata, not student payloads.
-create table private.migration_runs (
-  id uuid primary key default gen_random_uuid(),
-  source_project text not null,
-  source_database text not null,
-  started_at timestamptz not null default now(),
-  completed_at timestamptz,
-  status text not null check (status in ('planned', 'running', 'verified', 'failed')),
-  manifest_sha256 text,
-  notes text
-);
 
 -- Enable RLS on every exposed application table.
 alter table public.members enable row level security;
