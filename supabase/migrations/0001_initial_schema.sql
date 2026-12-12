@@ -31,6 +31,41 @@ create table private.member_auth_links (
   created_at timestamptz not null default now()
 );
 
+-- Per-source-document hashes support a record-by-record reconciliation without
+-- placing student payloads in the manifest. Source document IDs remain private.
+create table private.source_document_manifest (
+  source_collection text not null,
+  source_document_id text not null,
+  source_sha256 text not null,
+  target_table text,
+  target_document_id text,
+  mapping_status text not null check (
+    mapping_status in ('pending', 'imported', 'verified', 'review', 'excluded_by_policy')
+  ),
+  notes text,
+  primary key (source_collection, source_document_id)
+);
+
+-- Preserve the legacy appMigrations collection as data/metadata only. These markers
+-- must never cause old Firebase migration scripts to execute on Supabase.
+create table private.legacy_migration_markers (
+  source_document_id text primary key,
+  source_payload jsonb not null,
+  imported_at timestamptz not null default now()
+);
+
+-- Internal tables are not exposed to browser roles. RLS is defense in depth;
+-- access is reserved for trusted migration/server processes.
+alter table private.user_roles enable row level security;
+alter table private.member_auth_links enable row level security;
+alter table private.migration_runs enable row level security;
+alter table private.source_document_manifest enable row level security;
+alter table private.legacy_migration_markers enable row level security;
+
+revoke all on all tables in schema private from public, anon, authenticated;
+alter default privileges in schema private
+  revoke all on tables from public, anon, authenticated;
+
 create or replace function private.is_officer()
 returns boolean
 language sql
@@ -237,7 +272,7 @@ alter table public.directory_entries enable row level security;
 revoke all on public.members, public.deleted_members, public.submissions,
   public.meeting_point_awards, public.old_transcript_entries, public.events,
   public.officer_contacts, public.app_settings, public.audit_logs,
-  public.directory_entries from anon, authenticated;
+  public.directory_entries from public, anon, authenticated;
 
 grant select on public.members, public.deleted_members, public.submissions,
   public.meeting_point_awards, public.old_transcript_entries, public.events,
