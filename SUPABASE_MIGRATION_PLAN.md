@@ -86,7 +86,13 @@ No source document should be silently discarded because it looks old, unmatched,
 
 The currently published Free plan lists 500 MB of database capacity and 1 GB of file storage. Free projects may pause after a week of inactivity, and Free projects do not receive automatic database backups. Therefore, measure the real data and image sizes first, arrange regular off-platform database and file backups, and confirm the project's availability requirements before relying on Free for an active school service.
 
-## 7. Official Supabase references
+## 7. Staging schema draft
+
+A first schema/RLS draft is available at [`supabase/migrations/0001_initial_schema.sql`](./supabase/migrations/0001_initial_schema.sql) on this migration branch. It creates the relational table layout, private role/member-link mappings, a read-only directory projection, a private proof bucket, and deny-by-default browser write access. It is a **review draft only**: it has not been applied to any Supabase project and has not yet been executed against a local Supabase/Postgres instance. Its design deliberately routes writes through trusted Edge Functions/server endpoints; the frontend must be updated to use those before cutover.
+
+Before any identifiable-data export, obtain explicit faculty-sponsor/school approval and use an adult/school-controlled account. No credentials, exports, student information, or proof images should be pasted into chat or committed to GitHub.
+
+## 8. Official Supabase references
 
 - [Firestore data migration guide](https://supabase.com/kb/guides/migrate-from-firestore-data)
 - [Row Level Security guide](https://supabase.com/docs/guides/database/postgres/row-level-security)
@@ -95,4 +101,4 @@ The currently published Free plan lists 500 MB of database capacity and 1 GB of 
 - [Pricing and quotas](https://supabase.com/pricing)
 - [Database backup guidance](https://supabase.com/docs/guides/platform/backups)
 
-**Current completion status:** repository/source audit and migration inventory completed. No student data exported, no Supabase project connected or modified, no Firebase data/rules changed, and no production deployment performed.
+**Current completion status:** repository/source audit and migration inventory completed; initial SQL/RLS draft committed on the isolated migration branch. SQL has not been executed or tested. No student data exported, no Supabase project connected or modified, no Firebase data/rules changed, and no production deployment performed.
