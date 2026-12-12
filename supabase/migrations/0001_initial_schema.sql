@@ -66,6 +66,9 @@ grant execute on function private.current_member_id() to authenticated;
 
 -- Active profiles. Keep Firestore document IDs as text source IDs; student IDs and
 -- emails are deliberately not unique because legacy duplicates/conflicts must survive.
+-- Import mapping MUST exclude legacy passwordData/hasPassword and all credential-like
+-- fields from extra_fields. Quarantine any old salt/hash values only in an encrypted,
+-- access-restricted source archive; they are not Supabase Auth credentials.
 create table public.members (
   id text primary key,
   first_name text not null default '',
