@@ -29,7 +29,7 @@ Reviewed the current `main` branch and the React/TypeScript app under `src/`.
 | `publicDirectory` | Five grade partitions plus `_metadata`. This is a derived read projection, not the source of truth; preserve its source snapshot for comparison and rebuild the new directory from verified active-member rows. |
 | `appMigrations` | Existing migration markers and completion state. Preserve in a private migration ledger/archive; do not rerun old Firebase migrations as part of the Supabase import. |
 
-No source document should be silently discarded because it looks old, unmatched, duplicated, or unusual. Preserve original Firestore document IDs and the complete original JSON payload in a private, access-restricted migration archive. Typed relational columns can then support the new application without losing unknown legacy fields.
+No source document should be silently discarded because it looks old, unmatched, duplicated, or unusual. Preserve original Firestore document IDs and the complete original JSON payload in a private, access-restricted migration archive. Typed relational columns can then support the new application without losing unknown legacy fields. Exclude credential-like fields (`passwordData`, `hasPassword`, API keys, tokens) from public `extra_fields`; quarantine any credential material in an encrypted, access-restricted source archive and use a fresh, school-approved Auth enrollment process instead of importing old client-side password data.
 
 ## 3. Relationships and edge cases
 
