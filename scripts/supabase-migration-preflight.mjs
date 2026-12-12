@@ -54,14 +54,23 @@ function readCollection(file) {
   }
   throw new Error(`${path.basename(file)} must contain an array or object`);
 }
-function countSecrets(value, prefix = "") {
+function countSecrets(value) {
   let count = 0;
   if (!value || typeof value !== "object") return count;
   for (const [key, child] of Object.entries(value)) {
     if (SECRET_KEY.test(key)) count++;
-    else count += countSecrets(child, prefix ? prefix + "." + key : key);
+    else count += countSecrets(child);
   }
   return count;
+}
+function redactSecrets(value) {
+  if (Array.isArray(value)) return value.map(redactSecrets);
+  if (!value || typeof value !== "object") return value;
+  const safe = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (!SECRET_KEY.test(key)) safe[key] = redactSecrets(child);
+  }
+  return safe;
 }
 function validate(input) {
   const findings = [];
@@ -86,7 +95,9 @@ function validate(input) {
       if (seen.has(doc.id)) findings.push({ severity: "error", code: "DUPLICATE_DOCUMENT_ID", collection });
       seen.add(doc.id);
       secretFieldsExcluded += countSecrets(doc.data);
-      const normalized = stable(doc.data);
+      // Never include legacy credential material in the manifest hash. Even a
+      // hash can leak low-entropy secrets through offline guessing.
+      const normalized = stable(redactSecrets(doc.data));
       fingerprints.push({ collection, id: doc.id, sha256: sha256(JSON.stringify(normalized)) });
       if (collection === "submissions") {
         if (!REQUIRED_STATUS.has(doc.data?.status)) findings.push({ severity: "error", code: "INVALID_SUBMISSION_STATUS", collection });
@@ -163,6 +174,12 @@ function selfTest() {
     if (first.pendingSubmissions !== 1) throw new Error("Pending submission was not counted");
     if (first.unmatchedMemberReferences !== 2) throw new Error("Unmatched references were not detected");
     if (first.legacyCredentialFieldsExcluded !== 1) throw new Error("Legacy credential exclusion failed");
+    const configPath = path.join(temp, "config.json");
+    const altered = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    altered[0].data.officerCode = "A-DIFFERENT-FAKE-SECRET";
+    fs.writeFileSync(configPath, JSON.stringify(altered));
+    const secretChanged = validate(temp);
+    if (secretChanged.manifestSha256 !== first.manifestSha256) throw new Error("Secret value leaked into manifest fingerprint");
     if (first.errorCount !== 0) throw new Error("Synthetic fixture has validation errors");
     process.stdout.write(JSON.stringify({
       result: "PASS",
@@ -171,6 +188,7 @@ function selfTest() {
       pendingSubmissionPreservedInCounts: true,
       unmatchedReferencesFlagged: true,
       legacyCredentialExcluded: true,
+      secretValuesExcludedFromManifestHash: true,
       manifestSha256: first.manifestSha256
     }, null, 2) + "\n");
   } finally {
