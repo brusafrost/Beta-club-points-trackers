@@ -81,8 +81,8 @@ export default function App() {
     return page;
   }, []);
 
-  const loadOfficerPending = useCallback(async () => {
-    const page = await BetaStorage.loadOfficerPendingSubmissions();
+  const loadOfficerPending = useCallback(async (force = false) => {
+    const page = await BetaStorage.loadOfficerPendingSubmissions(force);
     setSubmissions(BetaStorage.getSubmissions());
     return page;
   }, []);

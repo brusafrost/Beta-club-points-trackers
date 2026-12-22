@@ -410,6 +410,7 @@ export class BetaStorage {
 
   private static async loadOfficerPendingSubmissionsOnce(force: boolean): Promise<PageLoadResult> {
     if (force) {
+      clearSessionCachePrefix('officer-pending-');
       localSubmissions = localSubmissions.filter(submission => submission.status !== 'Pending');
       pendingSubmissionCursor = null;
       pendingSubmissionsHaveMore = true;
@@ -445,7 +446,7 @@ export class BetaStorage {
     });
     const lastPending = snapshot.docs.at(-1);
     pendingSubmissionCursor = lastPending?.id || pendingSubmissionCursor;
-    pendingSubmissionsHaveMore = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
+    pendingSubmissionsHaveMore = snapshot.size === pageSize;
     const pageSubmissions = snapshot.docs.map(document => document.data() as Submission);
     localSubmissions = [...localSubmissions, ...pageSubmissions.filter(submission => !localSubmissions.some(existing => existing.id === submission.id))];
     setSessionCache(key, { submissions: pageSubmissions, hasMore: pendingSubmissionsHaveMore, cursor: pendingSubmissionCursor || undefined });
@@ -500,7 +501,7 @@ export class BetaStorage {
     officerRosterCursor = lastDocument
       ? { name: String(lastDocument.data().name || ''), id: lastDocument.id }
       : officerRosterCursor;
-    officerRosterHasMore = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
+    officerRosterHasMore = snapshot.size === pageSize;
     const pageMembers = snapshot.docs.map(document => document.data() as Member);
     localMembers = [...localMembers, ...pageMembers.filter(member => !localMembers.some(existing => existing.id === member.id))];
     setSessionCache(key, { members: pageMembers, hasMore: officerRosterHasMore, cursor: officerRosterCursor });
@@ -659,7 +660,7 @@ export class BetaStorage {
     adminCursors[collectionName] = last
       ? { value: String(last.get(orderField) || ''), id: last.id }
       : cursor;
-    adminHasMore[collectionName] = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
+    adminHasMore[collectionName] = snapshot.size === pageSize;
     const rows = snapshot.docs.map(document => document.data()) as Array<DeletedMember | AuditLog | MeetingPointAward | OldTranscriptEntry>;
     if (collectionName === 'deletedMembers') localDeletedMembers.push(...rows as DeletedMember[]);
     if (collectionName === 'auditLogs') localAuditLogs.push(...rows as AuditLog[]);
@@ -776,7 +777,7 @@ export class BetaStorage {
     }).then(snapshot => {
       const lastHistorical = snapshot.docs.at(-1);
       officerHistoricalSubmissionsCursor = lastHistorical?.id || officerHistoricalSubmissionsCursor;
-      officerHistoricalSubmissionsHasMore = snapshot.size === pageSize && getSessionReadBudget().remaining > 0;
+      officerHistoricalSubmissionsHasMore = snapshot.size === pageSize;
       const newSubmissions = snapshot.docs.map(document => document.data() as Submission);
       officerHistoricalSubmissions = [
         ...new Map([...officerHistoricalSubmissions, ...newSubmissions].map(submission => [submission.id, submission])).values()

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward, ServiceActivityType } from '../types';
 import { BetaStorage } from '../services/storage';
 import { getSessionReadBudget, resetSessionReadBudget } from '../services/firestoreReadBudget';
@@ -65,7 +65,7 @@ interface OfficerDashboardProps {
   onViewProof: (sub: Submission) => void;
   onViewMemberHistory?: (member: Member) => void;
   onLoadOfficerHistory: () => Promise<{ hasMore: boolean; loaded: number }>;
-  onLoadOfficerPending: () => Promise<{ hasMore: boolean; loaded: number }>;
+  onLoadOfficerPending: (force?: boolean) => Promise<{ hasMore: boolean; loaded: number }>;
   onLoadOfficerRosterPage: () => Promise<{ members: Member[]; hasMore: boolean }>;
   onLoadOfficerCatalogs: () => Promise<void>;
   onLoadOfficerAdminPage: (collectionName: 'deletedMembers' | 'auditLogs' | 'meetingPointAwards' | 'oldTranscriptEntries') => Promise<{ hasMore: boolean; loaded: number }>;
@@ -165,10 +165,27 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     ProofImageStore.getStorageEstimate().then(setStorageEstimate);
   }, []);
 
-  const needsHistory = activeTab === 'history'
-    || activeTab === 'tools'
-    || activeTab === 'students'
-    || (activeTab === 'inbox' && inboxFilter !== 'pending');
+  const [pendingHasMore, setPendingHasMore] = useState(true);
+  const [historyHasMore, setHistoryHasMore] = useState(true);
+  const [rosterHasMore, setRosterHasMore] = useState(true);
+  const [awardsHaveMore, setAwardsHaveMore] = useState(true);
+  const historySupportStarted = useRef(false);
+  const loadPendingPage = async (force = false) => {
+    const page = await onLoadOfficerPending(force);
+    setPendingHasMore(page.hasMore);
+  };
+  const loadHistoryPage = async () => {
+    const page = await onLoadOfficerHistory();
+    setHistoryHasMore(page.hasMore);
+  };
+  const loadRosterPage = async () => {
+    const page = await onLoadOfficerRosterPage();
+    setRosterHasMore(page.hasMore);
+  };
+  const loadAwardsPage = async () => {
+    const page = await onLoadOfficerAdminPage('meetingPointAwards');
+    setAwardsHaveMore(page.hasMore);
+  };
 
   const [readError, setReadError] = useState<string | null>(null);
   const [isInitialDashboardLoading, setIsInitialDashboardLoading] = useState(true);
@@ -185,39 +202,29 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     let active = true;
     setIsInitialDashboardLoading(true);
     setReadError(null);
-    void onLoadOfficerPending()
-      .catch(error => {
-        if (active) setReadError(describeOfficerReadError(error));
-      })
-      .finally(() => {
-        if (active) setIsInitialDashboardLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [onLoadOfficerPending]);  
-  // Fetch approved/rejected submission history automatically when a history-related
-  // section is opened. The existing 25-document page size and session cache remain.
+    // One bounded page per dataset, not an automatic scan of the collection.
+    void Promise.allSettled([
+      onLoadOfficerPending().then(page => { if (active) setPendingHasMore(page.hasMore); }),
+      onLoadOfficerHistory().then(page => { if (active) setHistoryHasMore(page.hasMore); }),
+      onLoadOfficerCatalogs()
+    ]).then(results => {
+      const failure = results.find(result => result.status === 'rejected');
+      if (active && failure?.status === 'rejected') setReadError(describeOfficerReadError(failure.reason));
+    }).finally(() => { if (active) setIsInitialDashboardLoading(false); });
+    return () => { active = false; };
+  // The dashboard is remounted for each session. Do not restart these reads
+  // merely because a parent renders with new callback identities.
+  }, []);
+
+  // Open the selector with one page each. Further pages require an explicit click.
   useEffect(() => {
-    if (!needsHistory || activeTab === 'students') return;
-    let active = true;
-
-    const loadCompleteHistory = async () => {
-      try {
-        let page = await onLoadOfficerHistory();
-        while (active && page.hasMore) {
-          page = await onLoadOfficerHistory();
-        }
-      } catch (error) {
-        if (active) setReadError(describeOfficerReadError(error));
-      }
-    };
-
-    void loadCompleteHistory();
-    return () => {
-      active = false;
-    };
-  }, [needsHistory, onLoadOfficerHistory]);
+    if (activeTab !== 'history' || historySupportStarted.current) return;
+    historySupportStarted.current = true;
+    void Promise.allSettled([loadRosterPage(), loadAwardsPage()]).then(results => {
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure?.status === 'rejected') setReadError(describeOfficerReadError(failure.reason));
+    });
+  }, [activeTab]);
 
   // Archive and audit pages are fetched only when the matching officer tab opens.
   useEffect(() => {
@@ -1009,6 +1016,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
           </div>
         </div>
 
+        <p className="text-xs text-zinc-500">Counts show loaded records. The event catalog loads at most 25 categories.</p>
         {/* Main Tabs */}
         <div className="flex w-full bg-zinc-100 p-1 rounded-xl border border-zinc-200 text-xs font-semibold overflow-x-auto shrink-0">
           <button
@@ -1110,11 +1118,12 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
         </div>
       </div>
 
-      {activeTab === 'inbox' && inboxFilter === 'pending' && (
-        <div className="flex justify-center">
-          <button type="button" onClick={() => { void runReadAction(onLoadOfficerPending); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
-            Refresh pending approvals (up to 25)
-          </button>
+      {activeTab === 'inbox' && (
+        <div className="flex flex-wrap justify-center gap-2 text-xs">
+          <button type="button" onClick={() => { void runReadAction(() => loadPendingPage(true)); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white font-semibold">Refresh pending approvals</button>
+          {pendingHasMore && <button type="button" onClick={() => { void runReadAction(() => loadPendingPage()); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white font-semibold">Load more pending</button>}
+          {historyHasMore && <button type="button" onClick={() => { void runReadAction(loadHistoryPage); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white font-semibold">Load more approved history</button>}
+          {(pendingHasMore || historyHasMore) && <p className="w-full text-center text-amber-800">Counts and lists show loaded records only. More pages may be available.</p>}
         </div>
       )}
       {activeTab === 'tools' && (
@@ -1614,7 +1623,18 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       {/* TAB 2: STUDENT HISTORY & TRANSCRIPTS */}
       {activeTab === 'history' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {unmatchedApprovedSubmissions.length > 0 && (
+          {(rosterHasMore || historyHasMore || pendingHasMore || awardsHaveMore) && (
+            <div role="status" className="lg:col-span-12 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2">
+              <p>History may be incomplete. Load each remaining page before exporting a transcript. Each click reads up to 25 records.</p>
+              <div className="flex flex-wrap gap-2">
+                {rosterHasMore && <button type="button" onClick={() => { void runReadAction(loadRosterPage); }} className="rounded border bg-white px-3 py-2">Load more students</button>}
+                {historyHasMore && <button type="button" onClick={() => { void runReadAction(loadHistoryPage); }} className="rounded border bg-white px-3 py-2">Load more approved history</button>}
+                {pendingHasMore && <button type="button" onClick={() => { void runReadAction(() => loadPendingPage()); }} className="rounded border bg-white px-3 py-2">Load more pending</button>}
+                {awardsHaveMore && <button type="button" onClick={() => { void runReadAction(loadAwardsPage); }} className="rounded border bg-white px-3 py-2">Load more meeting awards</button>}
+              </div>
+            </div>
+          )}
+          {!rosterHasMore && unmatchedApprovedSubmissions.length > 0 && (
             <section role="alert" className="lg:col-span-12 space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4">
               <div>
                 <h2 className="text-sm font-bold text-amber-950">Approved credits not linked to a roster profile ({unmatchedApprovedSubmissions.length})</h2>
@@ -1631,6 +1651,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
             </section>
           )}
           
+          <p className="lg:col-span-12 text-xs text-zinc-600">Transcript export includes submissions and meeting awards; imported prior-year carryover entries are not included.</p>
           {/* Left Column: Student Selector Sidebar (4 Cols) */}
           <div className="lg:col-span-4 bg-white rounded-2xl p-5 border border-zinc-200 shadow-xs space-y-4">
             <div>
@@ -1740,7 +1761,9 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
                     <button
                       type="button"
                       onClick={() => handleDownloadStudentTranscript(selectedStudent)}
-                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors"
+                      disabled={rosterHasMore || historyHasMore || pendingHasMore || awardsHaveMore}
+                      title={rosterHasMore || historyHasMore || pendingHasMore || awardsHaveMore ? 'Load all history pages before exporting' : undefined}
+                      className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors disabled:opacity-40"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>Export Official Transcript</span>
