@@ -247,10 +247,10 @@ async function run(): Promise<void> {
     await setDoc(accountRef, { totalPoints: 2, manualPointAdjustment: 0 }, { merge: true });
     const readsBeforePointEditing = getSessionReadBudget().used;
     assert.equal(await BetaStorage.updateMemberInline(studentId, 'totalPoints', 2), true);
-    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 3, 'inline point edits read the member, projection metadata, and one directory summary');
+    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 1, 'no-op inline point edits skip redundant directory reads');
     const adjustedPoints = await BetaStorage.setMemberTotalPoints(studentId, 5);
     assert.equal(adjustedPoints.success, true, 'manual point editing should update a member total');
-    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 6, 'editing the total should not run an aggregate submission query');
+    assert.equal(getSessionReadBudget().used, readsBeforePointEditing + 4, 'editing the total should not run an aggregate submission query');
     assert.equal(BetaStorage.getMemberById(studentId)?.manualPointAdjustment, 3, 'manual adjustments should preserve the existing earned-point portion');
     const syncedDirectory = (await getDoc(doc(db, 'publicDirectory', 'grade-11'))).data();
     assert.equal(syncedDirectory?.members.find((entry: { id: string }) => entry.id === studentId)?.totalPoints, 5, 'point changes should update the public roster projection');
