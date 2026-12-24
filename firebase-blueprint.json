@@ -1,0 +1,174 @@
+{
+  "entities": {
+    "Member": {
+      "title": "Member",
+      "description": "Registered Beta Club student profile and authoritative point balance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "firstName": { "type": "string", "maxLength": 100 },
+        "lastName": { "type": "string", "maxLength": 100 },
+        "name": { "type": "string", "maxLength": 200 },
+        "email": { "type": "string", "maxLength": 200 },
+        "studentId": { "type": "string", "pattern": "^[0-9]{9,10}$", "maxLength": 10 },
+        "gradeLevel": { "type": "number" },
+        "totalPoints": { "type": "number" },
+        "manualPointAdjustment": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "email", "totalPoints"]
+    },
+    "Submission": {
+      "title": "Submission",
+      "description": "Lightweight service hour submission metadata without embedded proof image blobs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 200 },
+        "studentId": { "type": "string", "maxLength": 32 },
+        "studentEmail": { "type": "string", "maxLength": 200 },
+        "category": { "type": "string", "maxLength": 200 },
+        "activityType": { "type": "string", "enum": ["BETA", "NONBETA"] },
+        "hours": { "type": "number" },
+        "points": { "type": "number" },
+        "date": { "type": "string", "maxLength": 32 },
+        "assignedTo": { "type": "string", "maxLength": 100 },
+        "proofUrl": { "type": "string", "maxLength": 250000 },
+        "hasProof": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["Pending", "Approved", "Rejected"] },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "comments": { "type": "string", "maxLength": 2000 },
+        "officerNotes": { "type": "string", "maxLength": 2000 },
+        "isArchivedFromQueue": { "type": "boolean" }
+      },
+      "required": ["id", "studentName", "studentEmail", "category", "hours", "points", "date", "status", "timestamp"]
+    },
+    "SubmissionProof": {
+      "title": "SubmissionProof",
+      "description": "Detached compressed verification proof image fetched strictly on demand.",
+      "type": "object",
+      "properties": {
+        "submissionId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "maxLength": 128 },
+        "proofUrl": { "type": "string", "maxLength": 250000 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["submissionId", "proofUrl", "updatedAt"]
+    },
+    "MeetingPointAward": {
+      "title": "MeetingPointAward",
+      "description": "Meeting attendance point award linked to a member.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "memberId": { "type": "string", "maxLength": 128 },
+        "meetingName": { "type": "string", "maxLength": 200 },
+        "points": { "type": "number" },
+        "awardedBy": { "type": "string", "maxLength": 100 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "memberId", "meetingName", "points", "timestamp"]
+    },
+    "OldTranscriptEntry": {
+      "title": "OldTranscriptEntry",
+      "description": "Imported prior-year transcript point entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "memberId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 32 },
+        "studentName": { "type": "string", "maxLength": 200 },
+        "sourceYear": { "type": "string", "maxLength": 32 },
+        "category": { "type": "string", "maxLength": 200 },
+        "points": { "type": "number" },
+        "importedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "memberId", "studentName", "sourceYear", "points", "importedAt"]
+    },
+    "EventItem": {
+      "title": "EventItem",
+      "description": "Official chapter service event category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "type": { "type": "string", "enum": ["BETA", "NONBETA"] },
+        "description": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["id", "name", "type"]
+    },
+    "Officer": {
+      "title": "Officer",
+      "description": "Officer directory entry.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "maxLength": 200 },
+        "name": { "type": "string", "maxLength": 200 },
+        "title": { "type": "string", "maxLength": 100 }
+      },
+      "required": ["email", "name"]
+    },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Chapter configuration document.",
+      "type": "object",
+      "properties": {
+        "pointCap": { "type": "number" },
+        "hoursRate": { "type": "number" },
+        "betaHoursTarget": { "type": "number" },
+        "nonBetaHoursTarget": { "type": "number" },
+        "officerCode": { "type": "string", "maxLength": 100 },
+        "clubName": { "type": "string", "maxLength": 200 },
+        "academicYear": { "type": "string", "maxLength": 32 },
+        "schoolName": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["pointCap", "hoursRate", "clubName", "academicYear", "schoolName"]
+    },
+    "PublicDirectoryBucket": {
+      "title": "PublicDirectoryBucket",
+      "description": "Derived grade-partitioned student rankings projection (optional).",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "rebuildId": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Officer audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 200 },
+        "target": { "type": "string", "maxLength": 200 },
+        "details": { "type": "string", "maxLength": 2000 },
+        "timestamp": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "action", "target", "timestamp"]
+    },
+    "DeletedMember": {
+      "title": "DeletedMember",
+      "description": "Archived member backup record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 200 },
+        "deletedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "name", "deletedAt"]
+    }
+  },
+  "firestore": {
+    "/members/{memberId}": { "schema": { "$ref": "#/entities/Member" }, "description": "Authoritative student profiles." },
+    "/submissions/{submissionId}": { "schema": { "$ref": "#/entities/Submission" }, "description": "Lightweight submission metadata without embedded proof blobs." },
+    "/submissionProofs/{submissionId}": { "schema": { "$ref": "#/entities/SubmissionProof" }, "description": "Detached compressed verification proof images fetched on demand." },
+    "/meetingPointAwards/{awardId}": { "schema": { "$ref": "#/entities/MeetingPointAward" }, "description": "Meeting point awards." },
+    "/oldTranscriptEntries/{entryId}": { "schema": { "$ref": "#/entities/OldTranscriptEntry" }, "description": "Imported prior-year transcript entries." },
+    "/events/{eventId}": { "schema": { "$ref": "#/entities/EventItem" }, "description": "Official chapter service event categories." },
+    "/officers/{officerId}": { "schema": { "$ref": "#/entities/Officer" }, "description": "Chapter officer list." },
+    "/config/{configId}": { "schema": { "$ref": "#/entities/AppConfig" }, "description": "Chapter settings." },
+    "/publicDirectory/{bucketId}": { "schema": { "$ref": "#/entities/PublicDirectoryBucket" }, "description": "Optional grade-bucketed student directory projection." },
+    "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Officer audit log entries." },
+    "/deletedMembers/{memberId}": { "schema": { "$ref": "#/entities/DeletedMember" }, "description": "Archived deleted member backups." }
+  }
+}

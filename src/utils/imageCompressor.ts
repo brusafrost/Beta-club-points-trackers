@@ -1,9 +1,10 @@
 /**
  * Client-side high efficiency image compressor for service slips & verification photos.
- * Downscales oversized image uploads (e.g. 12MP/5MB photos) to a crisp, high-legibility
- * slip thumbnail / proof (max 1200px dimension, JPEG 0.78 quality, ~100-180KB).
+ * Downscales oversized image uploads (e.g. 12MP/5MB photos) to a legible
+ * proof image (max 800px dimension, JPEG 0.58 quality, ~35-65KB) to minimize
+ * Firestore Enterprise 4 KiB read / 1 KiB write units.
  */
-export async function compressProofImage(file: File, maxDimension: number = 1200, quality: number = 0.78): Promise<string> {
+export async function compressProofImage(file: File, maxDimension: number = 800, quality: number = 0.58): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Failed to read image file'));
@@ -38,7 +39,12 @@ export async function compressProofImage(file: File, maxDimension: number = 1200
         ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(img, 0, 0, width, height);
 
-        const compressedDataUrl = canvas.toDataURL('image/jpeg', quality);
+        let currentQuality = quality;
+        let compressedDataUrl = canvas.toDataURL('image/jpeg', currentQuality);
+        while (compressedDataUrl.length > 235_000 && currentQuality > 0.25) {
+          currentQuality = Math.round((currentQuality - 0.12) * 100) / 100;
+          compressedDataUrl = canvas.toDataURL('image/jpeg', Math.max(0.25, currentQuality));
+        }
         resolve(compressedDataUrl);
       };
       img.src = e.target?.result as string;

@@ -9,11 +9,12 @@ import {
 } from 'firebase/firestore';
 
 // These are best-effort browser-side safeguards, not Firebase quota limits or security rules.
-const STUDENT_SESSION_READ_LIMIT = 40;
-const OFFICER_SESSION_READ_LIMIT = 500;
+const STUDENT_SESSION_READ_LIMIT = 200;
+const OFFICER_SESSION_READ_LIMIT = 2500;
 const SESSION_STATE_KEY = 'betaclub_firestore_read_budget_v1';
-const CACHE_TTL_MS = 10 * 60 * 1000;
-const PUBLIC_CACHE_TTL_MS = 60 * 60 * 1000;
+const CACHE_TTL_MS = 30 * 60 * 1000;
+const PUBLIC_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const ENTERPRISE_READ_UNIT_BYTES = 4096;
 
 interface ReadBudgetState {
   sessionId: string;
@@ -94,13 +95,20 @@ function currentReadLimit(): number {
     : STUDENT_SESSION_READ_LIMIT + budget.studentHistoryPageAllowances * 30;
 }
 
-function traceRead(trace: ReadTrace, docsRead: number, cache: 'app' | 'firestore-cache' | 'server-response', budgetUnits = Math.max(1, docsRead)): void {
+function traceRead(
+  trace: ReadTrace,
+  docsRead: number,
+  cache: 'app' | 'firestore-cache' | 'server-response',
+  budgetUnits = Math.max(1, docsRead),
+  estimatedBytes = 0
+): void {
   const env = (import.meta as ImportMeta & { env?: { DEV?: boolean; MODE?: string } }).env;
   if (forceTrace || env?.DEV || env?.MODE === 'test') {
     console.info('[firestore-read]', JSON.stringify({
       functionName: trace.functionName,
       collection: trace.collection,
       documentsReturned: docsRead,
+      estimatedBytes,
       sessionReadBudgetUnits: budget.reads,
       requestedMaximum: trace.maximum,
       clientBudgetUnits: budgetUnits,
@@ -128,6 +136,32 @@ function reserve(trace: ReadTrace): void {
 export type ReadResultSource = 'app' | 'firestore-cache' | 'server-response';
 
 /**
+ * Estimates serialized byte size of a Firestore document payload so the local
+ * safeguard approximates Firestore Enterprise 4 KiB read-unit billing.
+ */
+export function estimatePayloadBytes(data: unknown): number {
+  if (data === undefined || data === null) return 0;
+  try {
+    const serialized = JSON.stringify(data);
+    return typeof TextEncoder !== 'undefined'
+      ? new TextEncoder().encode(serialized).length
+      : serialized.length;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Estimates Firestore Enterprise billable read units for a single document
+ * (4 KiB chunks per document, minimum 1 unit for a server response).
+ */
+export function estimateDocumentReadUnits(data: unknown, source: ReadResultSource): number {
+  if (source !== 'server-response') return 0;
+  const bytes = estimatePayloadBytes(data);
+  return Math.max(1, Math.ceil(bytes / ENTERPRISE_READ_UNIT_BYTES));
+}
+
+/**
  * The browser-side read guard estimates billable server reads. A cache-only
  * result does not contact Firestore and therefore must not consume that guard.
  * Server queries can still incur one minimum read even when they return no docs.
@@ -138,12 +172,20 @@ export function estimateBillableReadUnits(returned: number, source: ReadResultSo
   return Math.max(1, documentCount);
 }
 
-function settle(trace: ReadTrace, returned: number, cache: 'firestore-cache' | 'server-response' = 'server-response'): void {
+function settle(
+  trace: ReadTrace,
+  returned: number,
+  cache: 'firestore-cache' | 'server-response' = 'server-response',
+  explicitUnits?: number,
+  estimatedBytes = 0
+): void {
   budget.reserved = Math.max(0, budget.reserved - trace.maximum);
-  const chargedEstimate = estimateBillableReadUnits(returned, cache);
+  const chargedEstimate = cache !== 'server-response'
+    ? 0
+    : Math.max(estimateBillableReadUnits(returned, cache), explicitUnits ?? 0);
   budget.reads += chargedEstimate;
   saveBudget();
-  traceRead(trace, returned, cache, chargedEstimate);
+  traceRead(trace, returned, cache, chargedEstimate, estimatedBytes);
 }
 
 function release(trace: ReadTrace): void {
@@ -158,7 +200,18 @@ export async function trackedGetDocs<T = unknown>(
   reserve(trace);
   try {
     const snapshot = await getDocs(ref);
-    settle(trace, snapshot.size, snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response');
+    const source: 'firestore-cache' | 'server-response' = snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response';
+    let estimatedBytes = 0;
+    let enterpriseUnits = 0;
+    if (source === 'server-response') {
+      for (const document of snapshot.docs) {
+        const bytes = estimatePayloadBytes(document.data());
+        estimatedBytes += bytes;
+        enterpriseUnits += Math.max(1, Math.ceil(bytes / ENTERPRISE_READ_UNIT_BYTES));
+      }
+      enterpriseUnits = Math.max(1, enterpriseUnits);
+    }
+    settle(trace, snapshot.size, source, enterpriseUnits, estimatedBytes);
     return snapshot;
   } catch (error) {
     release(trace);
@@ -173,7 +226,12 @@ export async function trackedGetDoc<T = unknown>(
   reserve(trace);
   try {
     const snapshot = await getDoc(ref);
-    settle(trace, 1, snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response');
+    const source: 'firestore-cache' | 'server-response' = snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response';
+    const estimatedBytes = source === 'server-response' && snapshot.exists() ? estimatePayloadBytes(snapshot.data()) : 0;
+    const enterpriseUnits = source === 'server-response'
+      ? Math.max(1, Math.ceil(estimatedBytes / ENTERPRISE_READ_UNIT_BYTES))
+      : 0;
+    settle(trace, 1, source, enterpriseUnits, estimatedBytes);
     return snapshot;
   } catch (error) {
     release(trace);
@@ -189,7 +247,12 @@ export async function trackedTransactionGet<T = unknown>(
   reserve(trace);
   try {
     const snapshot = await transaction.get(ref);
-    settle(trace, 1, snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response');
+    const source: 'firestore-cache' | 'server-response' = snapshot.metadata.fromCache ? 'firestore-cache' : 'server-response';
+    const estimatedBytes = source === 'server-response' && snapshot.exists() ? estimatePayloadBytes(snapshot.data()) : 0;
+    const enterpriseUnits = source === 'server-response'
+      ? Math.max(1, Math.ceil(estimatedBytes / ENTERPRISE_READ_UNIT_BYTES))
+      : 0;
+    settle(trace, 1, source, enterpriseUnits, estimatedBytes);
     return snapshot;
   } catch (error) {
     release(trace);

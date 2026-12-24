@@ -1,12 +1,12 @@
 {
-  "projectId": "compact-plexus-clcf1",
-  "appId": "1:804278453156:web:13753315e0f2763ff37731",
-  "apiKey": "AIzaSyBOPBSWQXcQVKjGQHh9QODKlTOBfzQsV78",
-  "authDomain": "compact-plexus-clcf1.firebaseapp.com",
+  "projectId": "beta-48456",
+  "appId": "1:881389591941:web:3f1f2bbce14e07bc1b78ec",
+  "apiKey": "AIzaSyAx0CMZfrs2T5qYHSLrkK_T9FCEuKJYob0",
+  "authDomain": "beta-48456.firebaseapp.com",
   "firestoreDatabaseId": "ai-studio-betaclubpointstr-5acfd9f5-9724-4468-8b13-1f8bc6d3f860",
-  "storageBucket": "compact-plexus-clcf1.firebasestorage.app",
-  "messagingSenderId": "804278453156",
+  "storageBucket": "beta-48456.firebasestorage.app",
+  "messagingSenderId": "881389591941",
   "measurementId": "",
-  "oAuthClientId": "804278453156-3ebko5vt7iie9lsg2dv7v5rrjs1umsp2.apps.googleusercontent.com",
+  "oAuthClientId": "881389591941-o8uaqr254161nt05p3l55odj1todkco8.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

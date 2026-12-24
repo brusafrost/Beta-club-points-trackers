@@ -1,19 +1,44 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /{document=**} {
-      // The current client login model still needs direct document reads.
-      // Collection queries must declare a small maximum, limiting one query
-      // but not the aggregate number of requests a caller can make.
-      // These compatibility rules are not a rate limit or full access control:
-      // unauthenticated direct reads and writes remain possible until a trusted
-      // authentication / App Check rollout is completed.
-      allow get: if true;
-      allow list: if request.query.limit != null && request.query.limit <= 25;
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
 
-      // Temporary compatibility only. Writes remain unauthenticated until
-      // Firebase Authentication and trusted role claims are implemented.
-      allow write: if true;
+    function isValidSubmissionProof(data, submissionId) {
+      return data.keys().hasAll(['submissionId', 'proofUrl', 'updatedAt'])
+        && data.keys().hasOnly(['submissionId', 'proofUrl', 'updatedAt'])
+        && data.submissionId is string
+        && data.submissionId == submissionId
+        && data.proofUrl is string
+        && data.proofUrl.size() > 0
+        && data.proofUrl.size() <= 250000
+        && data.updatedAt is string
+        && data.updatedAt.size() <= 64;
+    }
+
+    // Detached proof images can only be read individually on demand; bulk
+    // listing is forbidden so proof blobs can never drain Firestore read quota.
+    match /submissionProofs/{submissionId} {
+      allow get: if isValidId(submissionId);
+      allow list: if false;
+      allow create, update: if isValidId(submissionId)
+        && isValidSubmissionProof(request.resource.data, submissionId);
+      allow delete: if isValidId(submissionId);
+    }
+
+    match /{collectionName}/{document=**} {
+      // Compatibility rules for the current client login model:
+      // collection queries must declare a small maximum (<= 25).
+      // Explicitly exclude submissionProofs so OR semantics cannot bypass
+      // its non-listable, payload-bounded rule above.
+      // Migrate to firestore.rules.auth-draft + App Check enforcement to lock
+      // down unauthenticated reads and writes completely.
+      allow get: if collectionName != 'submissionProofs';
+      allow list: if collectionName != 'submissionProofs'
+        && request.query.limit != null
+        && request.query.limit <= 25;
+      allow write: if collectionName != 'submissionProofs';
     }
   }
 }

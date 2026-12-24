@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { Submission } from '../types';
-import { ProofImageStore } from '../services/imageStore';
+import { hasSubmissionProof, loadSubmissionProof } from '../services/submissionProofs';
 import { formatDate } from '../utils/dateFormatter';
-import { X, ExternalLink, Calendar, Clock, Award, User, AlertCircle, MessageSquare } from 'lucide-react';
+import { X, ExternalLink, Calendar, Clock, Award, User, AlertCircle, MessageSquare, Loader2 } from 'lucide-react';
 
 interface ProofModalProps {
   submission: Submission | null;
@@ -11,23 +11,45 @@ interface ProofModalProps {
 
 export const ProofModal: React.FC<ProofModalProps> = ({ submission, onClose }) => {
   const [loadedProof, setLoadedProof] = useState<string>('');
+  const [isLoadingProof, setIsLoadingProof] = useState<boolean>(false);
+  const [proofError, setProofError] = useState<string>('');
 
   useEffect(() => {
     if (!submission) {
       setLoadedProof('');
+      setIsLoadingProof(false);
+      setProofError('');
       return;
     }
 
-    if (submission.proofUrl) {
-      setLoadedProof(submission.proofUrl);
+    if (!hasSubmissionProof(submission)) {
+      setLoadedProof('');
+      setIsLoadingProof(false);
+      setProofError('');
+      return;
     }
 
-    // Attempt to load full high-res slip from IndexedDB if stored
-    ProofImageStore.getProofImage(submission.id).then((fullImg) => {
-      if (fullImg) {
-        setLoadedProof(fullImg);
-      }
-    });
+    let active = true;
+    setLoadedProof('');
+    setProofError('');
+    setIsLoadingProof(true);
+
+    loadSubmissionProof(submission)
+      .then((img) => {
+        if (active) setLoadedProof(img);
+      })
+      .catch((error) => {
+        if (active) {
+          setProofError(error instanceof Error ? error.message : 'Could not load proof image.');
+        }
+      })
+      .finally(() => {
+        if (active) setIsLoadingProof(false);
+      });
+
+    return () => {
+      active = false;
+    };
   }, [submission]);
 
   if (!submission) return null;
@@ -112,7 +134,17 @@ export const ProofModal: React.FC<ProofModalProps> = ({ submission, onClose }) =
 
           {/* Proof Image */}
           <div className="border border-dashed border-zinc-200 rounded-xl p-4 bg-zinc-50 flex flex-col items-center justify-center min-h-[200px]">
-            {loadedProof ? (
+            {isLoadingProof ? (
+              <div className="flex flex-col items-center gap-2 py-8 text-zinc-500 font-mono">
+                <Loader2 className="w-6 h-6 animate-spin text-zinc-700" />
+                <span>Loading verification slip...</span>
+              </div>
+            ) : proofError ? (
+              <div className="text-center py-8 text-red-700 font-mono space-y-1">
+                <AlertCircle className="w-5 h-5 mx-auto" />
+                <p>{proofError}</p>
+              </div>
+            ) : loadedProof ? (
               <div className="w-full flex flex-col items-center">
                 <img
                   src={loadedProof}

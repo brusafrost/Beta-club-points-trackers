@@ -64,6 +64,7 @@ export interface Submission {
   date: string;
   assignedTo: string;
   proofUrl: string;
+  hasProof?: boolean;
   status: SubmissionStatus;
   timestamp: string;
   comments?: string;

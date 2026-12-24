@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { Member, Submission, AppConfig, MeetingPointAward, EventItem } from '../types';
 import { BetaStorage } from '../services/storage';
 import { formatDate } from '../utils/dateFormatter';
+import { hasSubmissionProof } from '../services/submissionProofs';
 import { submissionBelongsToMember } from '../utils/submissionBelongsToMember';
 import { resolveServiceActivityType } from '../utils/serviceActivityType';
 import { getActivityPointTotals } from '../utils/activityPointTotals';
@@ -434,7 +435,7 @@ export const MemberHistoryModal: React.FC<MemberHistoryModalProps> = ({
 
                       {/* Action buttons */}
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {sub.proofUrl && onViewProof && (
+                        {hasSubmissionProof(sub) && onViewProof && (
                           <button
                             type="button"
                             onClick={() => onViewProof(sub)}

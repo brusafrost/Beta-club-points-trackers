@@ -5,7 +5,7 @@ import { db } from '../src/firebase';
 import { assertPublicDirectoryDocumentSize, createPublicDirectoryDocuments, PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION, type PublicDirectoryEntry } from '../src/services/publicDirectory';
 import type { Member } from '../src/types';
 
-const PROJECT_ID = 'compact-plexus-clcf1';
+const PROJECT_ID = 'beta-48456';
 const PAGE_SIZE = 25;
 const METADATA_ID = '_metadata';
 

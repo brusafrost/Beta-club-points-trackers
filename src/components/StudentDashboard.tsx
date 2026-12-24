@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { Member, Submission, AppConfig, MeetingPointAward, EventItem, OldTranscriptEntry } from '../types';
 import { BetaStorage } from '../services/storage';
+import { hasSubmissionProof } from '../services/submissionProofs';
 import { formatDate } from '../utils/dateFormatter';
 import { submissionBelongsToMember } from '../utils/submissionBelongsToMember';
 import { resolveServiceActivityType } from '../utils/serviceActivityType';
@@ -71,9 +72,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [isCommentModalOpen, setIsCommentModalOpen] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [inquiryPrefill, setInquiryPrefill] = useState<string>('');
-  const historySentinelRef = useRef<HTMLDivElement | null>(null);
   const historyRequestActive = useRef(false);
-  const historyScrollYAtLastRequest = useRef<number | null>(null);
 
   const officers = BetaStorage.getOfficers();
   const officialEvents = events;
@@ -116,44 +115,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const progressPct = Math.min(100, (approvedPoints / cap) * 100);
   const pointsRemaining = Math.max(0, cap - approvedPoints);
 
-  useEffect(() => {
-    if (
-      activeTab !== 'submissions'
-      || !historyHasMore
-      || historyLoading
-      || historyError
-      || !historySentinelRef.current
-    ) return;
-    const sentinel = historySentinelRef.current;
-    const requestNextPage = () => {
-      if (historyRequestActive.current || !historyHasMore || historyLoading || historyError) return;
-      const currentScrollY = window.scrollY;
-      const previousScrollY = historyScrollYAtLastRequest.current;
-      if (previousScrollY !== null && currentScrollY - previousScrollY < 300) return;
-      if (sentinel.getBoundingClientRect().top >= window.innerHeight + 800) return;
-      historyScrollYAtLastRequest.current = currentScrollY;
-      historyRequestActive.current = true;
-      void onLoadNextHistoryPage().finally(() => {
-        historyRequestActive.current = false;
-      });
-    };
-    const Observer = window.IntersectionObserver;
-    const observer = typeof Observer === 'function'
-      ? new Observer(entries => {
-        if (entries.some(entry => entry.isIntersecting)) requestNextPage();
-      }, { rootMargin: '800px 0px' })
-      : null;
-    observer?.observe(sentinel);
-    const checkPosition = () => requestNextPage();
-    window.addEventListener('scroll', checkPosition, { passive: true });
-    window.addEventListener('resize', checkPosition);
-    checkPosition();
-    return () => {
-      observer?.disconnect();
-      window.removeEventListener('scroll', checkPosition);
-      window.removeEventListener('resize', checkPosition);
-    };
-  }, [activeTab, historyHasMore, historyLoading, historyError, onLoadNextHistoryPage]);
+  // Complete student history is loaded automatically on sign-in in paced
+  // background batches so students never need to click "Load Older Submissions".
 
   // Filtered submissions for the dedicated submissions tab
   const filteredSubs = useMemo(() => {
@@ -593,7 +556,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     </div>
 
                     <div className="flex flex-col items-end gap-1.5 shrink-0">
-                      {sub.proofUrl && (
+                      {hasSubmissionProof(sub) && (
                         <button
                           type="button"
                           onClick={() => onViewProof(sub)}
@@ -957,21 +920,15 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
                       {/* Right: Proof Slip Thumbnail & Actions */}
                       <div className="flex sm:flex-col items-center sm:items-end justify-between sm:justify-start gap-2 shrink-0">
-                        {sub.proofUrl ? (
+                        {hasSubmissionProof(sub) ? (
                           <button
                             type="button"
                             onClick={() => onViewProof(sub)}
-                            className="group relative rounded-xl overflow-hidden border border-zinc-200 hover:border-zinc-400 transition-colors w-24 h-16 bg-zinc-100 flex items-center justify-center"
-                            title="Click to view full photo proof slip"
+                            className="px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-mono font-semibold flex items-center gap-1.5 transition-colors"
+                            title="Load and view verification proof slip"
                           >
-                            <img
-                              src={sub.proofUrl}
-                              alt="Proof slip"
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                            />
-                            <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-[10px] font-mono font-bold">
-                              View Slip
-                            </div>
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>View Slip</span>
                           </button>
                         ) : (
                           <span className="text-[11px] font-mono text-zinc-400 px-2 py-1 bg-zinc-100 rounded-lg">
@@ -996,22 +953,34 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             </div>
           )}
 
-          <div
-            ref={historySentinelRef}
-            aria-hidden="true"
-            className={historyHasMore ? 'h-2' : 'hidden'}
-          />
-          {historyLoading && (
-            <p role="status" className="py-2 text-center text-xs text-zinc-500">Loading more history...</p>
-          )}
-          {historyError && (
-            <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
-              Automatic history loading stopped: {historyError} Use Refresh dashboard to retry.
-            </p>
-          )}
-          {!historyHasMore && historyComplete && (
-            <p className="py-2 text-center text-xs text-zinc-500">All of your records are loaded.</p>
-          )}
+          <div className="pt-2 flex flex-col items-center gap-2">
+            {historyLoading && (
+              <p role="status" className="py-1 text-center text-xs text-zinc-500">Loading your complete transcript…</p>
+            )}
+            {historyError && (
+              <p role="alert" className="w-full rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+                Could not finish loading full history: {historyError}
+              </p>
+            )}
+            {historyHasMore && !historyLoading && historyError && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (historyRequestActive.current) return;
+                  historyRequestActive.current = true;
+                  void onLoadNextHistoryPage().finally(() => {
+                    historyRequestActive.current = false;
+                  });
+                }}
+                className="px-4 py-2 rounded-xl border border-zinc-300 bg-white hover:bg-zinc-100 text-xs font-mono font-semibold text-zinc-800 transition-colors"
+              >
+                Retry Loading History
+              </button>
+            )}
+            {!historyHasMore && historyComplete && (
+              <p className="py-1 text-center text-xs text-zinc-500">All of your records are loaded.</p>
+            )}
+          </div>
 
         </div>
       )}

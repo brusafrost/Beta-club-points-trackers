@@ -29,7 +29,9 @@ export default function App() {
   const [studentDirectoryError, setStudentDirectoryError] = useState<string | null>(null);
   const [studentHistoryLoadError, setStudentHistoryLoadError] = useState<string | null>(null);
   const [isStudentHistoryLoading, setIsStudentHistoryLoading] = useState(false);
-  const [isOfficerAnalyticsDataLoading, setIsOfficerAnalyticsDataLoading] = useState(false);
+  const [isOfficerDataLoading, setIsOfficerDataLoading] = useState(false);
+  const [officerLoadProgress, setOfficerLoadProgress] = useState<{ stage: string; members: number; submissions: number; awards: number; oldTranscripts: number } | null>(null);
+  const [officerDataLoadError, setOfficerDataLoadError] = useState<string | null>(null);
   const [events, setEvents] = useState<EventItem[]>([]);
   const [officers, setOfficers] = useState<Officer[]>([]);
   const [activeSection, setActiveSection] = useState<string>('dashboard');
@@ -53,27 +55,73 @@ export default function App() {
     () => BetaStorage.loadOfficerHistoricalSubmissions(),
     []
   );
+  const loadCompleteStudentHistory = useCallback(async (targetSession: AuthSession) => {
+    if (targetSession.isOfficer) return;
+    setIsStudentHistoryLoading(true);
+    setStudentHistoryLoadError(null);
+    try {
+      await BetaStorage.loadAllStudentHistory(targetSession);
+      refreshAllData();
+    } catch (error) {
+      setStudentHistoryLoadError(error instanceof Error ? error.message : 'Could not load complete student history.');
+    } finally {
+      setIsStudentHistoryLoading(false);
+    }
+  }, [refreshAllData]);
+
+  const loadCompleteOfficerData = useCallback(async () => {
+    setIsOfficerDataLoading(true);
+    setOfficerDataLoadError(null);
+    try {
+      await BetaStorage.loadAllOfficerData(progress => {
+        setOfficerLoadProgress(progress);
+      });
+      refreshAllData();
+    } catch (error) {
+      setOfficerDataLoadError(error instanceof Error ? error.message : 'Could not finish loading all club records.');
+    } finally {
+      setIsOfficerDataLoading(false);
+    }
+  }, [refreshAllData]);
+
   const refreshSessionData = useCallback(async () => {
     if (!session) return;
     try {
       setStudentHistoryLoadError(null);
-      await BetaStorage.loadSessionData(session, true);
-      refreshAllData();
+      setOfficerDataLoadError(null);
+      if (session.isOfficer) {
+        await BetaStorage.loadSessionData(session, true);
+        await loadCompleteOfficerData();
+      } else {
+        setIsStudentHistoryLoading(true);
+        await BetaStorage.loadSessionData(session, true);
+        refreshAllData();
+        await BetaStorage.loadAllStudentHistory(session);
+        refreshAllData();
+      }
     } catch (error) {
-      setStorageError(error instanceof Error ? error.message : 'Could not refresh data. Please try again.');
+      const msg = error instanceof Error ? error.message : 'Could not refresh data. Please try again.';
+      if (session.isOfficer) setOfficerDataLoadError(msg);
+      else setStudentHistoryLoadError(msg);
+      setStorageError(msg);
+    } finally {
+      setIsStudentHistoryLoading(false);
     }
-  }, [session, refreshAllData]);
+  }, [session, refreshAllData, loadCompleteOfficerData]);
+
   const loadNextStudentHistoryPage = useCallback(async () => {
-    if (!session || studentHistoryLoadError) return;
+    if (!session) return;
     setIsStudentHistoryLoading(true);
+    setStudentHistoryLoadError(null);
     try {
-      await BetaStorage.loadNextStudentHistoryPage(session);
+      await BetaStorage.loadAllStudentHistory(session);
+      refreshAllData();
     } catch (error) {
       setStudentHistoryLoadError(error instanceof Error ? error.message : 'Could not load more student history.');
     } finally {
       setIsStudentHistoryLoading(false);
     }
-  }, [session, studentHistoryLoadError]);
+  }, [session, refreshAllData]);
 
   const loadOfficerRosterPage = useCallback(async () => {
     const page = await BetaStorage.loadOfficerRosterPage();
@@ -104,50 +152,17 @@ export default function App() {
     BetaStorage.setOnChange(refreshAllData);
     BetaStorage.setOnStorageError(setStorageError);
   }, [refreshAllData]);
-  // Tracker and analytics pages require complete datasets. Load their pages
-  // automatically only when an officer opens either section; storage reuses
-  // its short-lived session cache when the officer returns.
+  // Automatically load all officer datasets sequentially on sign-in in
+  // quota-safe 25-document batches with short pauses between pages.
   useEffect(() => {
-    if (!session?.isOfficer || (activeSection !== 'tracker' && activeSection !== 'analytics')) {
-      setIsOfficerAnalyticsDataLoading(false);
+    if (!session?.isOfficer) {
+      setIsOfficerDataLoading(false);
+      setOfficerLoadProgress(null);
+      setOfficerDataLoadError(null);
       return;
     }
-    let active = true;
-    setIsOfficerAnalyticsDataLoading(true);
-
-    const loadCompleteAnalyticsData = async () => {
-      try {
-        let rosterPage = await BetaStorage.loadOfficerRosterPage();
-        while (active && rosterPage.hasMore) {
-          rosterPage = await BetaStorage.loadOfficerRosterPage();
-        }
-
-        let historyPage = await BetaStorage.loadOfficerHistoricalSubmissions();
-        while (active && historyPage.hasMore) {
-          historyPage = await BetaStorage.loadOfficerHistoricalSubmissions();
-        }
-
-        let awardsPage = await BetaStorage.loadOfficerAdminPage('meetingPointAwards');
-        while (active && awardsPage.hasMore) {
-          awardsPage = await BetaStorage.loadOfficerAdminPage('meetingPointAwards');
-        }
-
-        await BetaStorage.loadOfficerCatalogs();
-        if (active) refreshAllData();
-      } catch (error) {
-        if (active) {
-          setStorageError(error instanceof Error ? error.message : 'Could not load complete tracker data.');
-        }
-      } finally {
-        if (active) setIsOfficerAnalyticsDataLoading(false);
-      }
-    };
-
-    void loadCompleteAnalyticsData();
-    return () => {
-      active = false;
-    };
-  }, [session, activeSection, refreshAllData]);
+    void loadCompleteOfficerData();
+  }, [session, loadCompleteOfficerData]);
 
 
   useEffect(() => {
@@ -168,12 +183,19 @@ export default function App() {
     BetaStorage.setSessionDataScope(newSession);
     setSession(newSession);
     setStudentHistoryLoadError(null);
+    setOfficerDataLoadError(null);
+    setOfficerLoadProgress(null);
     setStudentDirectory([]);
     setStudentDirectoryError(null);
     refreshAllData();
     setActiveSection(newSession.isOfficer ? 'officer-dash' : 'dashboard');
     void BetaStorage.loadSessionData(newSession)
-      .then(refreshAllData)
+      .then(() => {
+        refreshAllData();
+        if (!newSession.isOfficer) {
+          void loadCompleteStudentHistory(newSession);
+        }
+      })
       .catch(error => setStorageError(error instanceof Error ? error.message : 'Could not load dashboard data.'));
   };
 
@@ -182,6 +204,8 @@ export default function App() {
     BetaStorage.clearSession();
     setSession(null);
     setStudentHistoryLoadError(null);
+    setOfficerDataLoadError(null);
+    setOfficerLoadProgress(null);
     setStudentDirectory([]);
     setStudentDirectoryError(null);
     setActiveSection('dashboard');
@@ -233,9 +257,22 @@ export default function App() {
 
         {/* Main Content Area */}
         <main className="flex-1">
-          {session.isOfficer && (activeSection === 'tracker' || activeSection === 'analytics') && isOfficerAnalyticsDataLoading && (
-            <div role="status" aria-live="polite" className="mb-4 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-600">
-              Loading the complete tracker data automatically…
+          {session.isOfficer && (isOfficerDataLoading || officerDataLoadError) && (
+            <div role={officerDataLoadError ? 'alert' : 'status'} className={`mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs ${officerDataLoadError ? 'border-amber-300 bg-amber-50 text-amber-950' : 'border-zinc-200 bg-white text-zinc-600'}`}>
+              <span>
+                {officerDataLoadError
+                  ? `Paused while loading all club records: ${officerDataLoadError}${officerDataLoadError.toLowerCase().includes('budget') ? ' If old inline photos caused this, open Settings & Database and click Move Next 10 Legacy Photos.' : ''}`
+                  : `Loading full club records automatically… (${members.length} students, ${submissions.length} submissions, ${meetingPointAwards.length} meeting awards, ${oldTranscriptEntries.length} prior-year records${officerLoadProgress?.stage && officerLoadProgress.stage !== 'done' ? ` · ${officerLoadProgress.stage}` : ''})`}
+              </span>
+              {officerDataLoadError && (
+                <button
+                  type="button"
+                  onClick={() => void loadCompleteOfficerData()}
+                  className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 text-white font-mono font-semibold"
+                >
+                  Retry Loading
+                </button>
+              )}
             </div>
           )}
           
@@ -323,9 +360,11 @@ export default function App() {
               members={members}
               submissions={submissions}
               meetingPointAwards={meetingPointAwards}
+              oldTranscriptEntries={oldTranscriptEntries}
               events={events}
               officers={officers}
               config={config}
+              isAutoLoading={isOfficerDataLoading}
               onRefresh={refreshAllData}
               onViewProof={setSelectedProofSub}
               onViewMemberHistory={setSelectedHistoryMember}
@@ -334,6 +373,7 @@ export default function App() {
               onLoadOfficerRosterPage={loadOfficerRosterPage}
               onLoadOfficerCatalogs={loadOfficerCatalogs}
               onLoadOfficerAdminPage={loadOfficerAdminPage}
+              onRetryFullLoad={loadCompleteOfficerData}
             />
           )}
 

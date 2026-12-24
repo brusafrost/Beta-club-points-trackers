@@ -335,7 +335,7 @@ async function run(): Promise<void> {
       isOfficer: true
     });
     await BetaStorage.loadSessionData({ token: 'officer-test-token', email: 'officer@example.invalid', isOfficer: true });
-    assert.equal(getSessionReadBudget().limit, 500, 'officer sessions should receive the 500-read ceiling');
+    assert.equal(getSessionReadBudget().limit, 2500, 'officer sessions should receive the 2500-read ceiling');
     const [pendingPage, duplicatePendingPage] = await Promise.all([
       BetaStorage.loadOfficerPendingSubmissions(),
       BetaStorage.loadOfficerPendingSubmissions()
@@ -369,7 +369,7 @@ async function run(): Promise<void> {
         maximum: 1
       });
     }
-    assert.equal(getSessionReadBudget().used, 500, 'the officer read ceiling should stop at exactly 500 estimates');
+    assert.equal(getSessionReadBudget().used, 2500, 'the officer read ceiling should stop at exactly 2500 estimates');
     await assert.rejects(
       trackedGetDocs(emptyReadQuery, {
         file: 'test_student_account.ts',
@@ -377,12 +377,12 @@ async function run(): Promise<void> {
         collection: 'read-budget-empty-test',
         maximum: 1
       }),
-      /read budget reached \(500\/500\)/,
-      'further officer reads must be blocked after the 500-read ceiling'
+      /read budget reached \(2500\/2500\)/,
+      'further officer reads must be blocked after the 2500-read ceiling'
     );
     resetSessionReadBudget();
     assert.equal(getSessionReadBudget().used, 0, 'an explicit budget reset should allow an officer to continue');
-    assert.equal(getSessionReadBudget().limit, 500, 'resetting an officer budget must preserve the officer limit');
+    assert.equal(getSessionReadBudget().limit, 2500, 'resetting an officer budget must preserve the officer limit');
     await Promise.all(officerRosterRefs.map(reference => deleteDoc(reference)));
 
     const batchApprovalGradeRef = doc(db, 'publicDirectory', 'grade-11');
@@ -459,7 +459,7 @@ async function run(): Promise<void> {
       const loadedSubmissionIds = new Set(BetaStorage.getSubmissions().map(submission => submission.id));
       assert.ok(batchApprovalMembers.every(member => loadedMemberIds.has(member.id)), 'the four roster pages should load all 100 approval targets');
       assert.ok(batchApprovalSubmissionRefs.every(reference => loadedSubmissionIds.has(reference.id)), 'the four queue pages should load all 100 pending submissions');
-      assert.equal(getSessionReadBudget().limit, 500, 'the approval workflow should use the larger officer safeguard');
+      assert.equal(getSessionReadBudget().limit, 2500, 'the approval workflow should use the larger officer safeguard');
 
       const budgetProbe = query(collection(db, 'batch-approval-budget-probe'), limit(1));
       while (getSessionReadBudget().remaining > 40) {
@@ -471,8 +471,8 @@ async function run(): Promise<void> {
         });
       }
       const protectedBatchResult = await BetaStorage.batchApproveAllPending('BETA');
-      assert.equal(protectedBatchResult.success, false, 'batch approval must refuse to consume the 50-read safety reserve');
-      assert.match(protectedBatchResult.error || '', /50.*reserve/i, 'the refusal should explain the protected read reserve');
+      assert.equal(protectedBatchResult.success, false, 'batch approval must refuse to consume the 250-read safety reserve');
+      assert.match(protectedBatchResult.error || '', /250.*reserve/i, 'the refusal should explain the protected read reserve');
       assert.equal((await getDoc(batchApprovalSubmissionRefs[0])).data()?.status, 'Pending', 'a refused batch must not change submission status');
       resetSessionReadBudget();
 
@@ -480,9 +480,9 @@ async function run(): Promise<void> {
       assert.equal(batchApprovalResult.success, true, batchApprovalResult.error);
       assert.equal(batchApprovalResult.count, 100, 'the officer should be able to approve 100 unique students in one batch');
       assert.equal((await getDoc(batchApprovalNonBetaRef)).data()?.status, 'Pending', 'approving Beta-specific submissions must leave Non-Beta submissions untouched');
-      assert.ok(getSessionReadBudget().remaining >= 50, 'a successful batch must preserve the 50-read safety reserve');
+      assert.ok(getSessionReadBudget().remaining >= 250, 'a successful batch must preserve the 250-read safety reserve');
       assert.equal(batchApprovalResult.skipped, 0, 'all 100 test submissions should match a unique student');
-      assert.ok(getSessionReadBudget().used <= 500, 'loading and approving 100 students should fit within the officer safeguard');
+      assert.ok(getSessionReadBudget().used <= 2500, 'loading and approving 100 students should fit within the officer safeguard');
       assert.equal(
         BetaStorage.getSubmissions().filter(submission =>
           batchApprovalSubmissionRefs.some(reference => reference.id === submission.id)
@@ -539,10 +539,10 @@ async function run(): Promise<void> {
       'switching to a student session must retain only that student profile'
     );
     assert.equal(getSessionReadBudget().used, 0, 'entering a student session must not load the shared student directory');
-    assert.equal(getSessionReadBudget().limit, 40, 'regular student sessions must retain the 40-read ceiling');
+    assert.equal(getSessionReadBudget().limit, 200, 'regular student sessions must retain the 200-read ceiling');
     resetSessionReadBudget();
     const studentEmptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));
-    for (let index = 0; index < 40; index++) {
+    for (let index = 0; index < 200; index++) {
       await trackedGetDocs(studentEmptyReadQuery, {
         file: 'test_student_account.ts',
         functionName: 'studentBudgetCeilingTest',
@@ -550,7 +550,7 @@ async function run(): Promise<void> {
         maximum: 1
       });
     }
-    assert.equal(getSessionReadBudget().used, 40, 'student read estimates should stop at 40');
+    assert.equal(getSessionReadBudget().used, 200, 'student read estimates should stop at 200');
     await assert.rejects(
       trackedGetDocs(studentEmptyReadQuery, {
         file: 'test_student_account.ts',
@@ -558,8 +558,8 @@ async function run(): Promise<void> {
         collection: 'read-budget-empty-test',
         maximum: 1
       }),
-      /read budget reached \(40\/40\)/,
-      'student reads must be blocked above the 40-read ceiling'
+      /read budget reached \(200\/200\)/,
+      'student reads must be blocked above the 200-read ceiling'
     );
 
     const readsBeforeStudentSubmissions = getSessionReadBudget().used;

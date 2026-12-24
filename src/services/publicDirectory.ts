@@ -71,6 +71,21 @@ export async function syncPublicDirectoryMembers(
   removedMembers: Member[],
   addedMembers: Member[]
 ): Promise<boolean> {
+  // Skip redundant directory transactions when a member's public fields
+  // (name, gradeLevel, totalPoints) did not actually change.
+  if (removedMembers.length === addedMembers.length && removedMembers.length > 0) {
+    const addedById = new Map(addedMembers.map(member => [member.id, toPublicDirectoryEntry(member)]));
+    const unchanged = removedMembers.every(removed => {
+      const next = addedById.get(removed.id);
+      if (!next) return false;
+      const prev = toPublicDirectoryEntry(removed);
+      return prev.name === next.name
+        && prev.gradeLevel === next.gradeLevel
+        && prev.totalPoints === next.totalPoints;
+    });
+    if (unchanged) return true;
+  }
+
   // The public directory is an optional read-only projection. The members
   // collection remains authoritative, so a missing, stale, or partial
   // projection must never block student registration or member/point updates.

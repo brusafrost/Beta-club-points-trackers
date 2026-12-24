@@ -1,5 +1,5 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward, ServiceActivityType } from '../types';
+import React, { useState, useMemo, useEffect } from 'react';
+import { Member, Submission, EventItem, Officer, AppConfig, MeetingPointAward, OldTranscriptEntry, ServiceActivityType } from '../types';
 import { BetaStorage } from '../services/storage';
 import { getSessionReadBudget, resetSessionReadBudget } from '../services/firestoreReadBudget';
 import { getUniqueMembers } from '../utils/memberDeduplicator';
@@ -9,6 +9,7 @@ import { resolveServiceActivityType } from '../utils/serviceActivityType';
 import { parseBulkPointEntries } from '../utils/bulkPointEntryParser';
 import { parseOldTranscriptImportText } from '../utils/oldTranscriptImportParser';
 import { ProofImageStore } from '../services/imageStore';
+import { hasSubmissionProof, migrateLegacyInlineProofsBatch } from '../services/submissionProofs';
 import { useToast } from '../context/ToastContext';
 import {
   CheckCircle2,
@@ -58,9 +59,11 @@ interface OfficerDashboardProps {
   members: Member[];
   submissions: Submission[];
   meetingPointAwards: MeetingPointAward[];
+  oldTranscriptEntries?: OldTranscriptEntry[];
   events: EventItem[];
   officers: Officer[];
   config: AppConfig;
+  isAutoLoading?: boolean;
   onRefresh: () => void;
   onViewProof: (sub: Submission) => void;
   onViewMemberHistory?: (member: Member) => void;
@@ -69,15 +72,18 @@ interface OfficerDashboardProps {
   onLoadOfficerRosterPage: () => Promise<{ members: Member[]; hasMore: boolean }>;
   onLoadOfficerCatalogs: () => Promise<void>;
   onLoadOfficerAdminPage: (collectionName: 'deletedMembers' | 'auditLogs' | 'meetingPointAwards' | 'oldTranscriptEntries') => Promise<{ hasMore: boolean; loaded: number }>;
+  onRetryFullLoad?: () => Promise<void>;
 }
 
 export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   members,
   submissions,
   meetingPointAwards,
+  oldTranscriptEntries = [],
   events,
   officers,
   config,
+  isAutoLoading = false,
   onRefresh,
   onViewProof,
   onViewMemberHistory,
@@ -85,7 +91,8 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
   onLoadOfficerPending,
   onLoadOfficerRosterPage,
   onLoadOfficerCatalogs,
-  onLoadOfficerAdminPage
+  onLoadOfficerAdminPage,
+  onRetryFullLoad
 }) => {
   const { showToast } = useToast();
   // 4-tab layout: Inbox, Student History & Transcripts, Tools/Bonus, Settings
@@ -165,30 +172,25 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     ProofImageStore.getStorageEstimate().then(setStorageEstimate);
   }, []);
 
-  const [pendingHasMore, setPendingHasMore] = useState(true);
-  const [historyHasMore, setHistoryHasMore] = useState(true);
-  const [rosterHasMore, setRosterHasMore] = useState(true);
-  const [awardsHaveMore, setAwardsHaveMore] = useState(true);
-  const historySupportStarted = useRef(false);
+  const {
+    pendingHasMore,
+    historyHasMore,
+    rosterHasMore,
+    awardsHaveMore,
+    deletedHasMore,
+    auditHasMore
+  } = BetaStorage.getOfficerDataStatus();
+  const [proofMigrationCursor, setProofMigrationCursor] = useState<string | null>(null);
+  const [proofMigrationStatus, setProofMigrationStatus] = useState<string>('');
+  const [isMigratingProofs, setIsMigratingProofs] = useState(false);
+  const [isAdminTabLoading, setIsAdminTabLoading] = useState(false);
+
   const loadPendingPage = async (force = false) => {
-    const page = await onLoadOfficerPending(force);
-    setPendingHasMore(page.hasMore);
-  };
-  const loadHistoryPage = async () => {
-    const page = await onLoadOfficerHistory();
-    setHistoryHasMore(page.hasMore);
-  };
-  const loadRosterPage = async () => {
-    const page = await onLoadOfficerRosterPage();
-    setRosterHasMore(page.hasMore);
-  };
-  const loadAwardsPage = async () => {
-    const page = await onLoadOfficerAdminPage('meetingPointAwards');
-    setAwardsHaveMore(page.hasMore);
+    await onLoadOfficerPending(force);
+    onRefresh();
   };
 
   const [readError, setReadError] = useState<string | null>(null);
-  const [isInitialDashboardLoading, setIsInitialDashboardLoading] = useState(true);
   const runReadAction = async (action: () => Promise<unknown>) => {
     setReadError(null);
     try {
@@ -198,35 +200,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     }
   };
 
-  useEffect(() => {
-    let active = true;
-    setIsInitialDashboardLoading(true);
-    setReadError(null);
-    // One bounded page per dataset, not an automatic scan of the collection.
-    void Promise.allSettled([
-      onLoadOfficerPending().then(page => { if (active) setPendingHasMore(page.hasMore); }),
-      onLoadOfficerHistory().then(page => { if (active) setHistoryHasMore(page.hasMore); }),
-      onLoadOfficerCatalogs()
-    ]).then(results => {
-      const failure = results.find(result => result.status === 'rejected');
-      if (active && failure?.status === 'rejected') setReadError(describeOfficerReadError(failure.reason));
-    }).finally(() => { if (active) setIsInitialDashboardLoading(false); });
-    return () => { active = false; };
-  // The dashboard is remounted for each session. Do not restart these reads
-  // merely because a parent renders with new callback identities.
-  }, []);
-
-  // Open the selector with one page each. Further pages require an explicit click.
-  useEffect(() => {
-    if (activeTab !== 'history' || historySupportStarted.current) return;
-    historySupportStarted.current = true;
-    void Promise.allSettled([loadRosterPage(), loadAwardsPage()]).then(results => {
-      const failure = results.find(result => result.status === 'rejected');
-      if (failure?.status === 'rejected') setReadError(describeOfficerReadError(failure.reason));
-    });
-  }, [activeTab]);
-
-  // Archive and audit pages are fetched only when the matching officer tab opens.
+  // Automatically load all Archive or Audit log pages when those tabs open.
   useEffect(() => {
     const collectionName = activeTab === 'deleted'
       ? 'deletedMembers'
@@ -235,55 +209,15 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
         : null;
     if (!collectionName) return;
     let active = true;
+    setIsAdminTabLoading(true);
 
-    const loadCompleteAdminList = async () => {
-      try {
-        let page = await onLoadOfficerAdminPage(collectionName);
-        while (active && page.hasMore) {
-          page = await onLoadOfficerAdminPage(collectionName);
-        }
-      } catch (error) {
-        if (active) setReadError(describeOfficerReadError(error));
-      }
-    };
+    void BetaStorage.loadAllOfficerAdminCollection(collectionName)
+      .then(() => { if (active) onRefresh(); })
+      .catch(error => { if (active) setReadError(describeOfficerReadError(error)); })
+      .finally(() => { if (active) setIsAdminTabLoading(false); });
 
-    void loadCompleteAdminList();
-    return () => {
-      active = false;
-    };
-  }, [activeTab, onLoadOfficerAdminPage]);
-
-  // The All Students matrix needs a complete roster for search, totals, and export.
-  // Fetch it only when that tab is opened, in the same bounded pages used elsewhere.
-  useEffect(() => {
-    if (activeTab !== 'students') return;
-    let active = true;
-
-    const loadCompleteRoster = async () => {
-      setReadError(null);
-      try {
-        let page = await onLoadOfficerRosterPage();
-        while (active && page.hasMore) {
-          page = await onLoadOfficerRosterPage();
-        }
-
-        // The matrix also calculates event totals from approved/rejected history.
-        // Load that after the roster so the 500-read local safeguard prioritizes
-        // a complete member list instead of racing two paginated datasets.
-        let historyPage = await onLoadOfficerHistory();
-        while (active && historyPage.hasMore) {
-          historyPage = await onLoadOfficerHistory();
-        }
-      } catch (error) {
-        if (active) setReadError(describeOfficerReadError(error));
-      }
-    };
-
-    void loadCompleteRoster();
-    return () => {
-      active = false;
-    };
-  }, [activeTab, onLoadOfficerRosterPage, onLoadOfficerHistory]);
+    return () => { active = false; };
+  }, [activeTab, onRefresh]);
 
   const meetingPointPreview = useMemo(() => {
     const membersByStudentId = new Map<string, Member[]>();
@@ -371,7 +305,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
     [submissions]
   );
   const commentSubs = useMemo(
-    () => submissions.filter(s => (s.comments && s.comments.trim().length > 0) || !s.proofUrl),
+    () => submissions.filter(s => (s.comments && s.comments.trim().length > 0) || !hasSubmissionProof(s)),
     [submissions]
   );
 
@@ -1119,25 +1053,38 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       </div>
 
       {activeTab === 'inbox' && (
-        <div className="flex flex-wrap justify-center gap-2 text-xs">
-          <button type="button" onClick={() => { void runReadAction(() => loadPendingPage(true)); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white font-semibold">Refresh pending approvals</button>
-          {pendingHasMore && <button type="button" onClick={() => { void runReadAction(() => loadPendingPage()); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white font-semibold">Load more pending</button>}
-          {historyHasMore && <button type="button" onClick={() => { void runReadAction(loadHistoryPage); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white font-semibold">Load more approved history</button>}
-          {(pendingHasMore || historyHasMore) && <p className="w-full text-center text-amber-800">Counts and lists show loaded records only. More pages may be available.</p>}
+        <div className="flex flex-wrap justify-center items-center gap-2 text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              void runReadAction(async () => {
+                await loadPendingPage(true);
+                while (BetaStorage.getOfficerDataStatus().pendingHasMore) {
+                  await onLoadOfficerPending(false);
+                }
+                onRefresh();
+              });
+            }}
+            className="px-4 py-2 rounded-xl border border-zinc-300 bg-white font-semibold hover:bg-zinc-50"
+          >
+            Refresh Pending Approvals
+          </button>
+          {(isAutoLoading || pendingHasMore || historyHasMore) && (
+            <span role="status" className="text-zinc-500 font-mono">
+              Loading all pending, approved, and student records…
+            </span>
+          )}
         </div>
       )}
       {activeTab === 'tools' && (
         <div className="flex justify-center gap-2">
           <button type="button" onClick={() => { void runReadAction(onLoadOfficerCatalogs); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
-            Load event and officer catalogs
+            Refresh Event & Officer Catalogs
           </button>
-          <button type="button" onClick={() => { void runReadAction(() => onLoadOfficerAdminPage('meetingPointAwards')); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
-            Load recent meeting awards
+          <button type="button" onClick={() => { void runReadAction(() => BetaStorage.loadAllOfficerAdminCollection('meetingPointAwards').then(onRefresh)); }} className="px-4 py-2 rounded-xl border border-zinc-300 bg-white text-xs font-semibold text-zinc-800 hover:bg-zinc-50">
+            Refresh Meeting Awards
           </button>
         </div>
-      )}
-      {activeTab === 'inbox' && isInitialDashboardLoading && (
-        <p role="status" className="text-center text-xs text-zinc-500">Loading pending approvals…</p>
       )}
       {readError && (
         <div role="alert" className="flex flex-col items-center gap-2 text-center text-xs text-red-700">
@@ -1163,12 +1110,33 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       {/* TAB X: ALL STUDENTS MATRIX */}
       {activeTab === 'students' && (
         <div className="bg-white rounded-2xl p-6 border border-zinc-200 shadow-xs space-y-5">
-          <div>
-            <h2 className="text-lg font-bold text-zinc-900">All Students — Points by Event</h2>
-            <p className="text-xs text-zinc-500 font-mono">Events shown as columns; approved points per event listed per student.</p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-bold text-zinc-900">All Students — Points by Event</h2>
+              <p className="text-xs text-zinc-500 font-mono">
+                Showing {members.length} students &amp; {submissions.length} submissions
+                {(isAutoLoading || rosterHasMore || historyHasMore) ? ' (loading remaining records…)' : ''}.
+              </p>
+            </div>
+            {(rosterHasMore || historyHasMore) && !isAutoLoading && onRetryFullLoad && (
+              <button
+                type="button"
+                onClick={() => void onRetryFullLoad()}
+                className="px-3 py-1.5 rounded-lg border border-zinc-300 bg-white hover:bg-zinc-100 text-xs font-mono font-semibold text-zinc-800"
+              >
+                Retry Full Load
+              </button>
+            )}
           </div>
 
-          <AllStudentsMatrix members={members} submissions={submissions} events={events} meetingPointAwards={meetingPointAwards} isOfficer />
+          <AllStudentsMatrix
+            members={members}
+            submissions={submissions}
+            events={events}
+            meetingPointAwards={meetingPointAwards}
+            oldTranscriptEntries={oldTranscriptEntries}
+            isOfficer
+          />
         </div>
       )}
 
@@ -1185,9 +1153,14 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
 
       {activeTab === 'deleted' && (
         <div className="bg-white rounded-2xl p-6 border border-zinc-200 shadow-xs space-y-4">
-          <div>
-            <h2 className="text-lg font-bold text-zinc-900">Deleted Member Archive</h2>
-            <p className="text-xs text-zinc-500 font-mono">Online backups available to every authorized officer.</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-bold text-zinc-900">Deleted Member Archive</h2>
+              <p className="text-xs text-zinc-500 font-mono">Online backups available to every authorized officer.</p>
+            </div>
+            {(isAdminTabLoading || deletedHasMore) && (
+              <span role="status" className="text-xs text-zinc-500 font-mono">Loading archive…</span>
+            )}
           </div>
           {BetaStorage.getDeletedMembers().length === 0 ? (
             <p className="p-8 text-center text-xs text-zinc-500 font-mono border border-dashed border-zinc-200 rounded-xl">No deleted member backups.</p>
@@ -1229,9 +1202,14 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
 
       {activeTab === 'audit' && (
         <div className="bg-white rounded-2xl p-6 border border-zinc-200 shadow-xs space-y-4">
-          <div>
-            <h2 className="text-lg font-bold text-zinc-900">Officer Audit Log</h2>
-            <p className="text-xs text-zinc-500 font-mono">Shared online history of roster, points, and review changes.</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-lg font-bold text-zinc-900">Officer Audit Log</h2>
+              <p className="text-xs text-zinc-500 font-mono">Shared online history of roster, points, and review changes.</p>
+            </div>
+            {(isAdminTabLoading || auditHasMore) && (
+              <span role="status" className="text-xs text-zinc-500 font-mono">Loading audit history…</span>
+            )}
           </div>
           <div className="space-y-2 max-h-[560px] overflow-y-auto">
             {BetaStorage.getAuditLogs().length === 0 ? <p className="p-8 text-center text-xs text-zinc-500 font-mono border border-dashed border-zinc-200 rounded-xl">No officer actions recorded yet.</p> : BetaStorage.getAuditLogs().map(log => (
@@ -1341,7 +1319,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
                     <button
                       type="button"
                       onClick={() => void handleToggleApproveAllMenu()}
-                      disabled={pendingSubs.length === 0 || isBatchApproving || isInitialDashboardLoading || isLoadingApprovalCatalogs}
+                      disabled={pendingSubs.length === 0 || isBatchApproving || isAutoLoading || pendingHasMore || isLoadingApprovalCatalogs}
                       aria-expanded={isApproveAllMenuOpen}
                       aria-haspopup="menu"
                       className="px-3.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-40 text-white rounded-xl text-xs font-semibold whitespace-nowrap flex items-center gap-1.5 shadow-xs transition-colors"
@@ -1539,22 +1517,16 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
                       {/* Right: Slip Photo & Review Action Buttons */}
                       <div className="flex lg:flex-col items-center lg:items-end justify-between lg:justify-start gap-3 shrink-0 pt-2 lg:pt-0 border-t lg:border-t-0 border-zinc-100">
                         
-                        {/* Photo Thumbnail */}
-                        {sub.proofUrl ? (
+                        {/* On-Demand Proof Slip Button (no inline base64 preloading) */}
+                        {hasSubmissionProof(sub) ? (
                           <button
                             type="button"
                             onClick={() => onViewProof(sub)}
-                            className="group relative rounded-xl overflow-hidden border border-zinc-200 hover:border-zinc-400 transition-colors w-28 h-18 bg-zinc-100 flex items-center justify-center shadow-2xs"
-                            title="Click to view slip photo"
+                            className="px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl text-xs font-mono font-semibold flex items-center gap-1.5 transition-colors shadow-2xs"
+                            title="Load and inspect verification slip photo"
                           >
-                            <img
-                              src={sub.proofUrl}
-                              alt="Proof slip"
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform"
-                            />
-                            <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-[10px] font-mono font-bold">
-                              View Slip
-                            </div>
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>View Slip</span>
                           </button>
                         ) : (
                           <span className="text-[11px] font-mono text-zinc-400 px-2.5 py-1.5 bg-zinc-100 rounded-lg">
@@ -1624,14 +1596,13 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
       {activeTab === 'history' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           {(rosterHasMore || historyHasMore || pendingHasMore || awardsHaveMore) && (
-            <div role="status" className="lg:col-span-12 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-2">
-              <p>History may be incomplete. Load each remaining page before exporting a transcript. Each click reads up to 25 records.</p>
-              <div className="flex flex-wrap gap-2">
-                {rosterHasMore && <button type="button" onClick={() => { void runReadAction(loadRosterPage); }} className="rounded border bg-white px-3 py-2">Load more students</button>}
-                {historyHasMore && <button type="button" onClick={() => { void runReadAction(loadHistoryPage); }} className="rounded border bg-white px-3 py-2">Load more approved history</button>}
-                {pendingHasMore && <button type="button" onClick={() => { void runReadAction(() => loadPendingPage()); }} className="rounded border bg-white px-3 py-2">Load more pending</button>}
-                {awardsHaveMore && <button type="button" onClick={() => { void runReadAction(loadAwardsPage); }} className="rounded border bg-white px-3 py-2">Load more meeting awards</button>}
-              </div>
+            <div role="status" className="lg:col-span-12 rounded-xl border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700 flex flex-wrap items-center justify-between gap-2">
+              <span>Loading complete student history automatically so transcripts are ready to export…</span>
+              {!isAutoLoading && onRetryFullLoad && (
+                <button type="button" onClick={() => void onRetryFullLoad()} className="rounded border border-zinc-300 bg-white px-3 py-1.5 font-semibold">
+                  Retry Full Load
+                </button>
+              )}
             </div>
           )}
           {!rosterHasMore && unmatchedApprovedSubmissions.length > 0 && (
@@ -1872,7 +1843,7 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
                           </div>
 
                           <div className="flex sm:flex-col items-center sm:items-end justify-between sm:justify-start gap-2 shrink-0">
-                            {sub.proofUrl && (
+                            {hasSubmissionProof(sub) && (
                               <button
                                 type="button"
                                 onClick={() => onViewProof(sub)}
@@ -2477,11 +2448,11 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
                   <span>Storage Engine Health</span>
                 </span>
                 <span className="font-mono text-[11px] font-bold text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded">
-                  Optimized
+                  Quota-Safe
                 </span>
               </div>
               <p className="text-emerald-900 text-[11px] font-mono leading-relaxed">
-                Verification photo slips are compressed and archived into <strong>IndexedDB</strong>, preventing browser localStorage limits from exhausting over 2 weeks, 7 months, or multiple academic years.
+                New proof photos are saved separately in <strong>submissionProofs</strong> and cached locally in <strong>IndexedDB</strong>, keeping submission list reads around ~0.5 KB (1 read unit) instead of 100–180 KB.
               </p>
               <div className="flex items-center justify-between text-[11px] font-mono text-emerald-900 pt-1 border-t border-emerald-200/60">
                 <span>IndexedDB Allocated: <strong>{storageEstimate.usageMB}</strong></span>
@@ -2489,48 +2460,67 @@ export const OfficerDashboard: React.FC<OfficerDashboardProps> = ({
               </div>
             </div>
 
-            {/* Option A: Start Fresh with 0 Members */}
-            <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200 space-y-2">
-              <h3 className="font-bold text-zinc-900 text-xs flex items-center gap-1.5">
-                <Trash2 className="w-3.5 h-3.5 text-zinc-700" />
-                <span>Start Fresh with 0 Members</span>
-              </h3>
-              <p className="text-[11px] text-zinc-500 font-mono">
-                Clears all sample test submissions so you can launch for your official school chapter.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  BetaStorage.clearToZeroState();
-                  showToast({ title: 'Zero State Ready', message: 'Chapter initialized with 0 members for official launch.', type: 'warning' });
-                  onRefresh();
-                }}
-                className="px-3.5 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl font-mono text-xs font-semibold shadow-xs transition-colors"
-              >
-                Clear All to 0 Members
-              </button>
-            </div>
-
-            {/* Option B: Load Sample Members */}
+            {/* Bounded Legacy Proof Extraction */}
             <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200 space-y-2">
               <h3 className="font-bold text-zinc-900 text-xs flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-zinc-700" />
-                <span>Load Sample Chapter Data</span>
+                <span>Optimize Legacy Proof Photos</span>
               </h3>
               <p className="text-[11px] text-zinc-500 font-mono">
-                Populate sample students, logs, and queue for evaluation or demonstration.
+                Moves old inline photos out of submission documents into the detached proof collection in safe batches of 10.
               </p>
-              <button
-                type="button"
-                onClick={() => {
-                  BetaStorage.resetToSeedData();
-                  showToast({ title: 'Sample Data Loaded', message: 'Populated sample member roster and submissions.', type: 'info' });
-                  onRefresh();
-                }}
-                className="px-3.5 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-800 border border-zinc-300 rounded-xl font-mono text-xs font-semibold transition-colors cursor-pointer"
-              >
-                Load Sample Chapter Data
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isMigratingProofs}
+                  onClick={async () => {
+                    setIsMigratingProofs(true);
+                    try {
+                      const result = await migrateLegacyInlineProofsBatch(proofMigrationCursor, 10);
+                      setProofMigrationCursor(result.nextCursor);
+                      if (result.error) {
+                        setProofMigrationStatus(`Stopped: ${result.error}`);
+                        showToast({ title: 'Migration Paused', message: result.error, type: 'warning' });
+                      } else {
+                        const skippedNote = result.skipped > 0 ? ` (${result.skipped} left inline for safety)` : '';
+                        const msg = `Scanned ${result.scanned}, moved ${result.migrated} legacy photo(s)${skippedNote}.${result.hasMore ? ' Click again for next batch.' : ' Batch scan complete.'}`;
+                        setProofMigrationStatus(msg);
+                        showToast({ title: 'Legacy Proofs Optimized', message: msg, type: 'success' });
+                      }
+                    } finally {
+                      setIsMigratingProofs(false);
+                    }
+                  }}
+                  className="px-3.5 py-2 bg-zinc-900 hover:bg-zinc-800 text-white rounded-xl font-mono text-xs font-semibold shadow-xs transition-colors disabled:opacity-50"
+                >
+                  {isMigratingProofs ? 'Optimizing Batch…' : 'Move Next 10 Legacy Photos'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetSessionReadBudget();
+                    setProofMigrationStatus('Tab read safeguard reset. You can continue optimizing legacy photos.');
+                    showToast({ title: 'Safeguard Reset', message: 'Ready to continue optimizing legacy photos.', type: 'info' });
+                  }}
+                  className="px-3 py-2 bg-white hover:bg-zinc-100 text-zinc-700 border border-zinc-300 rounded-xl font-mono text-xs font-semibold transition-colors"
+                >
+                  Reset Read Safeguard
+                </button>
+              </div>
+              {proofMigrationStatus && (
+                <p className="text-[11px] font-mono text-zinc-700">{proofMigrationStatus}</p>
+              )}
+            </div>
+
+            {/* Data Protection Notice (replaces legacy no-op sample/clear buttons) */}
+            <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200 space-y-2 md:col-span-2">
+              <h3 className="font-bold text-zinc-900 text-xs flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-700" />
+                <span>Live Chapter Data Protection</span>
+              </h3>
+              <p className="text-[11px] text-zinc-600 font-mono">
+                Bulk wipe and sample-data buttons are disabled on live chapters so no student records, points, or submissions can be accidentally cleared. To remove a single member safely with an archive backup, use the Member Roster tab.
+              </p>
             </div>
 
           </div>

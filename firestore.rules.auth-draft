@@ -29,6 +29,33 @@ service cloud.firestore {
       allow delete: if isOfficer();
     }
 
+    match /submissionProofs/{submissionId} {
+      allow get: if isOfficer()
+        || (signedIn()
+          && exists(/databases/$(database)/documents/submissions/$(submissionId))
+          && isStudent(get(/databases/$(database)/documents/submissions/$(submissionId)).data.studentId));
+      allow list: if false;
+      allow create, update: if request.resource.data.keys().hasAll(['submissionId', 'proofUrl', 'updatedAt'])
+        && request.resource.data.keys().hasOnly(['submissionId', 'proofUrl', 'updatedAt'])
+        && request.resource.data.submissionId == submissionId
+        && request.resource.data.proofUrl is string
+        && request.resource.data.proofUrl.size() > 0
+        && request.resource.data.proofUrl.size() <= 250000
+        && request.resource.data.updatedAt is string
+        && request.resource.data.updatedAt.size() <= 64
+        && (isOfficer()
+          || (signedIn()
+            && exists(/databases/$(database)/documents/submissions/$(submissionId))
+            && isStudent(get(/databases/$(database)/documents/submissions/$(submissionId)).data.studentId)));
+      allow delete: if isOfficer();
+    }
+
+    match /publicDirectory/{bucketId} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow write: if isOfficer();
+    }
+
     match /meetingPointAwards/{awardId} {
       allow get, list: if isOfficer() || isStudent(resource.data.memberId);
       allow write: if isOfficer();
