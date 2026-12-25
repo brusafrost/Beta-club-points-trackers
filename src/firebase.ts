@@ -8,12 +8,12 @@ import {
 } from 'firebase/firestore';
 
 const firebaseConfig = {
-  projectId: "beta-48456",
-  appId: "1:881389591941:web:3f1f2bbce14e07bc1b78ec",
-  apiKey: "AIzaSyAx0CMZfrs2T5qYHSLrkK_T9FCEuKJYob0",
-  authDomain: "beta-48456.firebaseapp.com",
-  storageBucket: "beta-48456.firebasestorage.app",
-  messagingSenderId: "881389591941",
+  projectId: "compact-plexus-clcf1",
+  appId: "1:804278453156:web:13753315e0f2763ff37731",
+  apiKey: "AIzaSyBOPBSWQXcQVKjGQHh9QODKlTOBfzQsV78",
+  authDomain: "compact-plexus-clcf1.firebaseapp.com",
+  storageBucket: "compact-plexus-clcf1.firebasestorage.app",
+  messagingSenderId: "804278453156",
 };
 
 const app = initializeApp(firebaseConfig);
