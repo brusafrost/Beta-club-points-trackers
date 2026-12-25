@@ -356,7 +356,7 @@ async function run(): Promise<void> {
     const secondRosterPage = await BetaStorage.loadOfficerRosterPage();
     assert.equal(secondRosterPage.members.length, 25, 'officers should be able to load a full second roster page');
     assert.equal(secondRosterPage.hasMore, true);
-    assert.equal(getSessionReadBudget().used, 81, 'officer config, approvals, directory metadata/synchronization, and two roster pages should fit below 500 reads');
+    assert.equal(getSessionReadBudget().used, 80, 'cached public config, approvals, directory metadata/synchronization, and two roster pages should fit well below 2500 reads');
 
     setFirestoreReadTraceForTests(false);
     const emptyReadQuery = query(collection(db, 'read-budget-empty-test'), limit(1));
