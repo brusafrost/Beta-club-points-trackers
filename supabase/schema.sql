@@ -71,6 +71,7 @@ create index if not exists idx_submissions_status on beta_firebase_import.submis
 create index if not exists idx_submissions_student_id on beta_firebase_import.submissions (student_id);
 create index if not exists idx_submissions_student_email_lower on beta_firebase_import.submissions (lower(student_email));
 create index if not exists idx_submissions_timestamp_desc on beta_firebase_import.submissions (timestamp desc);
+create index if not exists idx_submissions_member_id on beta_firebase_import.submissions (member_id);
 
 -- 4. Bulk meeting point awards
 create table if not exists beta_firebase_import.meeting_point_awards (
@@ -177,4 +178,11 @@ alter table beta_firebase_import.events enable row level security;
 alter table beta_firebase_import.officers enable row level security;
 alter table beta_firebase_import.deleted_members enable row level security;
 alter table beta_firebase_import.audit_logs enable row level security;
+alter table beta_firebase_import.app_migrations enable row level security;
+
+-- Custom-schema Data API access. RLS remains enabled and no user policies are created.
+grant usage on schema beta_firebase_import to anon, authenticated, service_role;
+grant all on all tables in schema beta_firebase_import to anon, authenticated, service_role;
+alter default privileges for role postgres in schema beta_firebase_import
+  grant all on tables to anon, authenticated, service_role;
 alter table beta_firebase_import.app_migrations enable row level security;
