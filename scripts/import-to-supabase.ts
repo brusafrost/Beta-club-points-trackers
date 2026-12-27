@@ -386,7 +386,11 @@ async function main(): Promise<void> {
   if (!hoursOk) allMatch = false;
   console.log(`  ${hoursOk ? 'OK  ' : 'FAIL'} submissions.hours sum: backup=${expectedHoursSum}, supabase=${supabaseHoursSum}`);
 
-  const matchCounts = submissionRows.reduce((acc, row) => { acc[String(row.member_match_status)] = (acc[String(row.member_match_status)] || 0) + 1; return acc; }, {} as Record<string, number>);
+  const matchCounts = submissionRows.reduce<Record<string, number>>((acc, row) => {
+    const key = String(row.member_match_status);
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {});
   console.log(`  Submission-to-member link report: ${JSON.stringify(matchCounts)}`);
   if ((matchCounts.ambiguous || 0) > 0) console.warn('Some submissions have ambiguous student matches; they remain unlinked rather than being assigned incorrectly.');
   if ((matchCounts.unmatched || 0) > 0) console.warn('Some submissions have no unique roster match; original student ID/email/name are preserved for manual review.');
