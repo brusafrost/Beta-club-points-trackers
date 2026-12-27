@@ -147,7 +147,7 @@ async function sumNumericColumn(table: string, column: string): Promise<number> 
 }
 
 async function verifyImportTarget(): Promise<void> {
-  const tables = ['app_config','members','submissions','meeting_point_awards','old_transcript_entries','events','officers','deleted_members','audit_logs','app_migrations'];
+  const tables = ['app_config','members','submissions','meeting_point_awards','old_transcript_entries','events','officers','deleted_members','audit_logs','app_migrations','public_directory'];
   for (const table of tables) {
     await countRows(table); // Confirms the custom schema is exposed and the table is reachable before any writes.
   }
@@ -164,7 +164,7 @@ async function main(): Promise<void> {
     throw new Error('This appears to be a checkpoint/partial backup, not a completed final backup. Refusing import.');
   }
   await verifyImportTarget();
-  const requiredCollections = ['members','submissions','meetingPointAwards','oldTranscriptEntries','events','officers','deletedMembers','auditLogs','appMigrations'];
+  const requiredCollections = ['members','submissions','meetingPointAwards','oldTranscriptEntries','events','officers','deletedMembers','auditLogs','appMigrations','publicDirectory'];
   for (const name of requiredCollections) {
     if (!Array.isArray(backup.collections?.[name]) || typeof backup.checksums?.counts?.[name] !== 'number') {
       throw new Error(`Backup is missing completed collection/checksum: ${name}. Refusing import.`);
@@ -334,6 +334,11 @@ async function main(): Promise<void> {
     };
   }), 'archive_id');
 
+  await upsertRows('public_directory', (backup.collections.publicDirectory || []).map(d => ({
+    id: String(d._docId ?? d.id),
+    document: d
+  })), 'id');
+
   await upsertRows('app_migrations', (backup.collections.appMigrations || []).map(m => ({
     id: String(m._docId ?? m.id),
     document: m
@@ -358,7 +363,8 @@ async function main(): Promise<void> {
     ['officers', backup.checksums.counts.officers || 0, 'officers'],
     ['deletedMembers', backup.checksums.counts.deletedMembers || 0, 'deleted_members'],
     ['auditLogs', backup.checksums.counts.auditLogs || 0, 'audit_logs'],
-    ['appMigrations', backup.checksums.counts.appMigrations || 0, 'app_migrations']
+    ['appMigrations', backup.checksums.counts.appMigrations || 0, 'app_migrations'],
+    ['publicDirectory', backup.checksums.counts.publicDirectory || 0, 'public_directory']
   ];
   let allMatch = true;
   for (const [label, expected, table] of checks) {
