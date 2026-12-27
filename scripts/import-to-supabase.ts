@@ -206,9 +206,9 @@ async function main(): Promise<void> {
 
   const memberIdSet = new Set(members.map(m => String(m.id)));
   const deletedMemberIdSet = new Set((backup.collections.deletedMembers || []).map(d => String(d.id ?? d._docId ?? '')));
-  for (const row of [...(backup.collections.meetingPointAwards || []), ...(backup.collections.oldTranscriptEntries || [])]) {
+  for (const row of (backup.collections.meetingPointAwards || [])) {
     const linkedId = String(row.memberId ?? '');
-    if (!linkedId) throw new Error(`Missing memberId relationship in Firebase record ${row._docId ?? row.id}. Refusing import.`);
+    if (!linkedId) throw new Error(`Missing memberId relationship in meeting award ${row._docId ?? row.id}. Refusing import.`);
     if (!memberIdSet.has(linkedId) && !deletedMemberIdSet.has(linkedId)) {
       throw new Error(`Broken member relationship in Firebase backup: ${row._docId ?? row.id} references missing member ${linkedId}. Refusing import.`);
     }
@@ -287,7 +287,7 @@ async function main(): Promise<void> {
 
   await upsertRows('old_transcript_entries', (backup.collections.oldTranscriptEntries || []).map(t => ({
     id: String(t._docId ?? t.id),
-    member_id: String(t.memberId ?? ''),
+    member_id: t.memberId ? String(t.memberId) : null,
     student_id: t.studentId ? String(t.studentId) : null,
     student_name: String(t.studentName ?? ''),
     source_year: String(t.sourceYear ?? ''),
