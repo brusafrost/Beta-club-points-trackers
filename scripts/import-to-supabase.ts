@@ -5,6 +5,7 @@ interface BackupPayload {
   sourceProjectId: string;
   checksums: {
     counts: Record<string, number>;
+    hasConfig?: boolean;
     detachedProofCount: number;
     inlinePhotoCount: number;
     totalMemberPoints: number;
@@ -31,17 +32,41 @@ const authHeaders = {
   Authorization: `Bearer ${SERVICE_KEY}`
 };
 
+function toNullableNumber(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function extensionForMime(contentType: string): string {
+  const mime = contentType.toLowerCase();
+  if (mime.includes('png')) return 'png';
+  if (mime.includes('webp')) return 'webp';
+  if (mime.includes('gif')) return 'gif';
+  if (mime.includes('heic')) return 'heic';
+  if (mime.includes('heif')) return 'heif';
+  if (mime.includes('svg')) return 'svg';
+  if (mime.includes('pdf')) return 'pdf';
+  if (mime.includes('bmp')) return 'bmp';
+  return 'jpg';
+}
+
 function parseDataUrl(dataUrl: string): { contentType: string; bytes: Buffer; ext: string } | null {
   const match = /^data:([^;]+);base64,(.+)$/s.exec(dataUrl.trim());
   if (!match) return null;
-  const contentType = match[1].toLowerCase();
-  const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+  const contentType = match[1].toLowerCase().trim();
+  const ext = extensionForMime(contentType);
   return { contentType, bytes: Buffer.from(match[2], 'base64'), ext };
 }
 
-async function uploadProofImage(submissionId: string, rawProof: string): Promise<string> {
+async function uploadProofImage(
+  submissionId: string,
+  rawProof: string
+): Promise<{ path: string; kind: 'uploaded' | 'external' }> {
   const parsed = parseDataUrl(rawProof);
-  if (!parsed) return rawProof.trim(); // keep existing external http(s) URL as-is
+  if (!parsed) {
+    return { path: rawProof.trim(), kind: 'external' };
+  }
   const safeId = submissionId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const storagePath = `${safeId}.${parsed.ext}`;
   const res = await fetch(`${SUPABASE_URL}/storage/v1/object/submission-proofs/${storagePath}`, {
@@ -57,7 +82,7 @@ async function uploadProofImage(submissionId: string, rawProof: string): Promise
     const body = await res.text();
     throw new Error(`Storage upload failed for ${submissionId} (${res.status}): ${body}`);
   }
-  return storagePath;
+  return { path: storagePath, kind: 'uploaded' };
 }
 
 async function upsertRows(table: string, rows: Array<Record<string, unknown>>, onConflict: string): Promise<void> {
@@ -89,6 +114,29 @@ async function countRows(table: string): Promise<number> {
   return Number(range.split('/')[1] || 0);
 }
 
+async function sumNumericColumn(table: string, column: string): Promise<number> {
+  const pageSize = 1000;
+  let offset = 0;
+  let total = 0;
+  while (true) {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/${table}?select=${encodeURIComponent(column)}&offset=${offset}&limit=${pageSize}`,
+      { headers: authHeaders }
+    );
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`Sum check failed for ${table}.${column} (${res.status}): ${body}`);
+    }
+    const rows = (await res.json()) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      total += Number(row[column]) || 0;
+    }
+    if (rows.length < pageSize) break;
+    offset += pageSize;
+  }
+  return Math.round(total * 100) / 100;
+}
+
 async function main(): Promise<void> {
   const backup = JSON.parse(readFileSync(BACKUP_FILE, 'utf8')) as BackupPayload;
   console.log(`Importing backup from ${backup.sourceProjectId} (${backup.exportedAt})...`);
@@ -108,14 +156,14 @@ async function main(): Promise<void> {
   }
 
   const members = (backup.collections.members || []).map(m => ({
-    id: String(m.id),
+    id: String(m._docId ?? m.id),
     first_name: String(m.firstName ?? ''),
     last_name: String(m.lastName ?? ''),
     name: String(m.name ?? ''),
     email: String(m.email ?? ''),
     total_points: Number(m.totalPoints ?? 0),
-    manual_point_adjustment: m.manualPointAdjustment === undefined ? null : Number(m.manualPointAdjustment),
-    grade_level: m.gradeLevel === undefined ? null : Number(m.gradeLevel),
+    manual_point_adjustment: toNullableNumber(m.manualPointAdjustment),
+    grade_level: toNullableNumber(m.gradeLevel),
     student_id: m.studentId ? String(m.studentId) : null,
     has_password: Boolean(m.hasPassword),
     password_data: m.passwordData ? String(m.passwordData) : null,
@@ -125,16 +173,19 @@ async function main(): Promise<void> {
 
   const submissionRows: Array<Record<string, unknown>> = [];
   let uploadedProofs = 0;
+  let externalProofUrls = 0;
   for (const s of backup.collections.submissions || []) {
-    const subId = String(s.id);
+    const subId = String(s._docId ?? s.id);
     const rawProof =
       (typeof s.proofUrl === 'string' && s.proofUrl.trim())
       || backup.submissionProofs?.[subId]?.proofUrl
       || '';
     let proofPath = '';
     if (rawProof) {
-      proofPath = await uploadProofImage(subId, rawProof);
-      uploadedProofs += 1;
+      const uploaded = await uploadProofImage(subId, rawProof);
+      proofPath = uploaded.path;
+      if (uploaded.kind === 'uploaded') uploadedProofs += 1;
+      else externalProofUrls += 1;
     }
     submissionRows.push({
       id: subId,
@@ -151,15 +202,15 @@ async function main(): Promise<void> {
       has_proof: Boolean(proofPath || s.hasProof),
       status: s.status === 'Approved' || s.status === 'Rejected' ? s.status : 'Pending',
       timestamp: String(s.timestamp ?? new Date().toISOString()),
-      comments: s.comments === undefined ? null : String(s.comments),
-      officer_notes: s.officerNotes === undefined ? null : String(s.officerNotes),
+      comments: s.comments === undefined || s.comments === null ? null : String(s.comments),
+      officer_notes: s.officerNotes === undefined || s.officerNotes === null ? null : String(s.officerNotes),
       is_archived_from_queue: Boolean(s.isArchivedFromQueue)
     });
   }
   await upsertRows('submissions', submissionRows, 'id');
 
   await upsertRows('meeting_point_awards', (backup.collections.meetingPointAwards || []).map(a => ({
-    id: String(a.id),
+    id: String(a._docId ?? a.id),
     member_id: String(a.memberId ?? ''),
     meeting_name: String(a.meetingName ?? ''),
     points: Number(a.points ?? 1),
@@ -168,52 +219,56 @@ async function main(): Promise<void> {
   })), 'id');
 
   await upsertRows('old_transcript_entries', (backup.collections.oldTranscriptEntries || []).map(t => ({
-    id: String(t.id),
+    id: String(t._docId ?? t.id),
     member_id: String(t.memberId ?? ''),
     student_id: t.studentId ? String(t.studentId) : null,
     student_name: String(t.studentName ?? ''),
     source_year: String(t.sourceYear ?? ''),
     category: String(t.category ?? ''),
     points: Number(t.points ?? 0),
-    notes: t.notes === undefined ? null : String(t.notes),
+    notes: t.notes === undefined || t.notes === null ? null : String(t.notes),
     imported_at: String(t.importedAt ?? new Date().toISOString()),
     status: t.status === 'review' ? 'review' : 'matched',
     matched_by: t.matchedBy === 'manual' || t.matchedBy === 'name' ? t.matchedBy : 'studentId'
   })), 'id');
 
   await upsertRows('events', (backup.collections.events || []).map(e => ({
-    id: String(e.id),
+    id: String(e._docId ?? e.id),
     name: String(e.name ?? ''),
     type: e.type === 'NONBETA' ? 'NONBETA' : 'BETA',
     description: String(e.description ?? ''),
-    default_hours_rate: e.defaultHoursRate === undefined ? null : Number(e.defaultHoursRate)
+    default_hours_rate: toNullableNumber(e.defaultHoursRate)
   })), 'id');
 
   await upsertRows('officers', (backup.collections.officers || []).map(o => ({
-    email: String(o.email || o.id),
+    email: String(o.email || o._docId || o.id),
     name: String(o.name ?? ''),
-    title: o.title === undefined ? null : String(o.title)
+    title: o.title === undefined || o.title === null ? null : String(o.title)
   })), 'email');
 
-  await upsertRows('deleted_members', (backup.collections.deletedMembers || []).map(d => ({
-    archive_id: String(d.id),
-    id: String(d.id),
-    first_name: String(d.firstName ?? ''),
-    last_name: String(d.lastName ?? ''),
-    name: String(d.name ?? ''),
-    email: String(d.email ?? ''),
-    total_points: Number(d.totalPoints ?? 0),
-    manual_point_adjustment: d.manualPointAdjustment === undefined ? null : Number(d.manualPointAdjustment),
-    grade_level: d.gradeLevel === undefined ? null : Number(d.gradeLevel),
-    student_id: d.studentId ? String(d.studentId) : null,
-    has_password: Boolean(d.hasPassword),
-    password_data: d.passwordData ? String(d.passwordData) : null,
-    created_at: d.createdAt ? String(d.createdAt) : null,
-    deleted_at: String(d.deletedAt ?? new Date().toISOString())
-  })), 'archive_id');
+  await upsertRows('deleted_members', (backup.collections.deletedMembers || []).map(d => {
+    const archiveId = String(d._docId ?? d.id);
+    const originalMemberId = String(d.id ?? archiveId);
+    return {
+      archive_id: archiveId,
+      id: originalMemberId,
+      first_name: String(d.firstName ?? ''),
+      last_name: String(d.lastName ?? ''),
+      name: String(d.name ?? ''),
+      email: String(d.email ?? ''),
+      total_points: Number(d.totalPoints ?? 0),
+      manual_point_adjustment: toNullableNumber(d.manualPointAdjustment),
+      grade_level: toNullableNumber(d.gradeLevel),
+      student_id: d.studentId ? String(d.studentId) : null,
+      has_password: Boolean(d.hasPassword),
+      password_data: d.passwordData ? String(d.passwordData) : null,
+      created_at: d.createdAt ? String(d.createdAt) : null,
+      deleted_at: String(d.deletedAt ?? new Date().toISOString())
+    };
+  }), 'archive_id');
 
   await upsertRows('audit_logs', (backup.collections.auditLogs || []).map(l => ({
-    id: String(l.id),
+    id: String(l._docId ?? l.id),
     action: String(l.action ?? ''),
     target: String(l.target ?? ''),
     details: String(l.details ?? ''),
@@ -222,6 +277,7 @@ async function main(): Promise<void> {
 
   console.log('\nVerification Report (Firebase backup vs Supabase):');
   const checks: Array<[string, number, string]> = [
+    ['app_config', backup.config ? 1 : 0, 'app_config'],
     ['members', backup.checksums.counts.members || 0, 'members'],
     ['submissions', backup.checksums.counts.submissions || 0, 'submissions'],
     ['meetingPointAwards', backup.checksums.counts.meetingPointAwards || 0, 'meeting_point_awards'],
@@ -234,15 +290,30 @@ async function main(): Promise<void> {
   let allMatch = true;
   for (const [label, expected, table] of checks) {
     const actual = await countRows(table);
-    const ok = actual >= expected;
+    const ok = actual === expected;
     if (!ok) allMatch = false;
     console.log(`  ${ok ? 'OK  ' : 'FAIL'} ${label}: backup=${expected}, supabase=${actual}`);
   }
+
+  const supabasePointsSum = await sumNumericColumn('members', 'total_points');
+  const expectedPointsSum = Math.round((backup.checksums.totalMemberPoints || 0) * 100) / 100;
+  const pointsOk = Math.abs(supabasePointsSum - expectedPointsSum) <= 0.01;
+  if (!pointsOk) allMatch = false;
+  console.log(`  ${pointsOk ? 'OK  ' : 'FAIL'} members.total_points sum: backup=${expectedPointsSum}, supabase=${supabasePointsSum}`);
+
+  const supabaseHoursSum = await sumNumericColumn('submissions', 'hours');
+  const expectedHoursSum = Math.round((backup.checksums.totalSubmissionHours || 0) * 100) / 100;
+  const hoursOk = Math.abs(supabaseHoursSum - expectedHoursSum) <= 0.01;
+  if (!hoursOk) allMatch = false;
+  console.log(`  ${hoursOk ? 'OK  ' : 'FAIL'} submissions.hours sum: backup=${expectedHoursSum}, supabase=${supabaseHoursSum}`);
+
   console.log(`  Proof images uploaded to Supabase Storage: ${uploadedProofs}`);
+  console.log(`  External proof URLs preserved: ${externalProofUrls}`);
+
   if (!allMatch) {
-    throw new Error('One or more table counts did not match. DO NOT switch the live website yet.');
+    throw new Error('One or more table counts or numeric sums did not match EXACTLY. DO NOT switch the live website yet.');
   }
-  console.log('\nSUCCESS: Every student record matches. Your Firebase database was NOT modified.');
+  console.log('\nSUCCESS: Every table count, member point total, and submission hour total matches EXACTLY. Your Firebase database was NOT modified.');
 }
 
 main().catch(error => {
