@@ -23,7 +23,9 @@ const COLLECTIONS = [
   'events',
   'officers',
   'deletedMembers',
-  'auditLogs'
+  'auditLogs',
+  'appMigrations',
+  'publicDirectory'
 ] as const;
 
 type BackupCollection = (typeof COLLECTIONS)[number];
@@ -201,6 +203,8 @@ async function main(): Promise<void> {
     'oldTranscriptEntries',
     'deletedMembers',
     'auditLogs',
+    'appMigrations',
+    'publicDirectory',
     'submissions'
   ];
 

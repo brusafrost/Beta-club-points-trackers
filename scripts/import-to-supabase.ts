@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 interface BackupPayload {
   exportedAt: string;
   sourceProjectId: string;
+  partial?: boolean;
+  completedCollections?: string[];
   checksums: {
     counts: Record<string, number>;
     hasConfig?: boolean;
@@ -19,6 +21,8 @@ interface BackupPayload {
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const BACKUP_FILE = process.argv[2] || '';
+const DB_SCHEMA = process.env.SUPABASE_DB_SCHEMA || 'beta_firebase_import';
+if (!/^[a-z][a-z0-9_]*$/.test(DB_SCHEMA)) throw new Error('Invalid SUPABASE_DB_SCHEMA.');
 
 if (!SUPABASE_URL || !SERVICE_KEY || !BACKUP_FILE) {
   console.error(
@@ -30,6 +34,10 @@ if (!SUPABASE_URL || !SERVICE_KEY || !BACKUP_FILE) {
 const authHeaders = {
   apikey: SERVICE_KEY,
   Authorization: `Bearer ${SERVICE_KEY}`
+};
+const schemaHeaders = {
+  'Content-Profile': DB_SCHEMA,
+  'Accept-Profile': DB_SCHEMA
 };
 
 function toNullableNumber(value: unknown): number | null {
@@ -92,6 +100,7 @@ async function upsertRows(table: string, rows: Array<Record<string, unknown>>, o
       method: 'POST',
       headers: {
         ...authHeaders,
+        ...schemaHeaders,
         'Content-Type': 'application/json',
         Prefer: 'resolution=merge-duplicates,return=minimal'
       },
@@ -107,7 +116,7 @@ async function upsertRows(table: string, rows: Array<Record<string, unknown>>, o
 async function countRows(table: string): Promise<number> {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}?select=*`, {
     method: 'HEAD',
-    headers: { ...authHeaders, Prefer: 'count=exact' }
+    headers: { ...authHeaders, ...schemaHeaders, Prefer: 'count=exact' }
   });
   if (!res.ok) throw new Error(`Count check failed for ${table} (${res.status})`);
   const range = res.headers.get('content-range') || '*/0';
@@ -121,7 +130,7 @@ async function sumNumericColumn(table: string, column: string): Promise<number> 
   while (true) {
     const res = await fetch(
       `${SUPABASE_URL}/rest/v1/${table}?select=${encodeURIComponent(column)}&offset=${offset}&limit=${pageSize}`,
-      { headers: authHeaders }
+      { headers: { ...authHeaders, ...schemaHeaders } }
     );
     if (!res.ok) {
       const body = await res.text();
@@ -137,9 +146,33 @@ async function sumNumericColumn(table: string, column: string): Promise<number> 
   return Math.round(total * 100) / 100;
 }
 
+async function verifyImportTarget(): Promise<void> {
+  const tables = ['app_config','members','submissions','meeting_point_awards','old_transcript_entries','events','officers','deleted_members','audit_logs','app_migrations','public_directory'];
+  for (const table of tables) {
+    await countRows(table); // Confirms the custom schema is exposed and the table is reachable before any writes.
+  }
+  const bucketRes = await fetch(`${SUPABASE_URL}/storage/v1/bucket/submission-proofs`, { headers: authHeaders });
+  if (!bucketRes.ok) throw new Error(`Required Storage bucket submission-proofs is unavailable (${bucketRes.status}).`);
+  const bucket = await bucketRes.json() as { public?: boolean };
+  if (bucket.public !== false) throw new Error('submission-proofs bucket must remain private. Refusing import.');
+}
+
 async function main(): Promise<void> {
   const backup = JSON.parse(readFileSync(BACKUP_FILE, 'utf8')) as BackupPayload;
-  console.log(`Importing backup from ${backup.sourceProjectId} (${backup.exportedAt})...`);
+  console.log(`Importing backup from ${backup.sourceProjectId} (${backup.exportedAt}) into schema ${DB_SCHEMA}...`);
+  if (backup.partial === true || (backup.completedCollections && backup.completedCollections.length)) {
+    throw new Error('This appears to be a checkpoint/partial backup, not a completed final backup. Refusing import.');
+  }
+  await verifyImportTarget();
+  const requiredCollections = ['members','submissions','meetingPointAwards','oldTranscriptEntries','events','officers','deletedMembers','auditLogs','appMigrations','publicDirectory'];
+  for (const name of requiredCollections) {
+    if (!Array.isArray(backup.collections?.[name]) || typeof backup.checksums?.counts?.[name] !== 'number') {
+      throw new Error(`Backup is missing completed collection/checksum: ${name}. Refusing import.`);
+    }
+    if (backup.collections[name].length !== backup.checksums.counts[name]) {
+      throw new Error(`Backup checksum mismatch inside file for ${name}. Refusing import.`);
+    }
+  }
 
   if (backup.config) {
     await upsertRows('app_config', [{
@@ -171,6 +204,34 @@ async function main(): Promise<void> {
   }));
   await upsertRows('members', members, 'id');
 
+  const memberIdSet = new Set(members.map(m => String(m.id)));
+  const deletedMemberIdSet = new Set((backup.collections.deletedMembers || []).map(d => String(d.id ?? d._docId ?? '')));
+  for (const row of (backup.collections.meetingPointAwards || [])) {
+    const linkedId = String(row.memberId ?? '');
+    if (!linkedId) throw new Error(`Missing memberId relationship in meeting award ${row._docId ?? row.id}. Refusing import.`);
+    if (!memberIdSet.has(linkedId) && !deletedMemberIdSet.has(linkedId)) {
+      throw new Error(`Broken member relationship in Firebase backup: ${row._docId ?? row.id} references missing member ${linkedId}. Refusing import.`);
+    }
+  }
+
+  const memberRows = members;
+  const normalize = (value: unknown) => String(value ?? '').trim().toLocaleLowerCase('en-US');
+  const matchMember = (submission: Record<string, unknown>): { id: string | null; status: string } => {
+    const studentId = normalize(submission.studentId);
+    const email = normalize(submission.studentEmail);
+    const name = normalize(submission.studentName);
+    const byStudentId = studentId ? memberRows.filter(m => normalize(m.student_id) === studentId) : [];
+    if (byStudentId.length === 1) return { id: String(byStudentId[0].id), status: 'matched_student_id' };
+    if (byStudentId.length > 1) return { id: null, status: 'ambiguous' };
+    const byEmail = email ? memberRows.filter(m => normalize(m.email) === email) : [];
+    if (byEmail.length === 1) return { id: String(byEmail[0].id), status: 'matched_email' };
+    if (byEmail.length > 1) return { id: null, status: 'ambiguous' };
+    const byName = name ? memberRows.filter(m => normalize(m.name) === name) : [];
+    if (byName.length === 1) return { id: String(byName[0].id), status: 'matched_name' };
+    if (byName.length > 1) return { id: null, status: 'ambiguous' };
+    return { id: null, status: 'unmatched' };
+  };
+
   const submissionRows: Array<Record<string, unknown>> = [];
   let uploadedProofs = 0;
   let externalProofUrls = 0;
@@ -181,14 +242,20 @@ async function main(): Promise<void> {
       || backup.submissionProofs?.[subId]?.proofUrl
       || '';
     let proofPath = '';
+    if (s.hasProof === true && !rawProof) {
+      throw new Error(`Submission ${subId} is marked as having proof, but no inline or detached proof was exported. Refusing import to avoid silently losing evidence.`);
+    }
     if (rawProof) {
       const uploaded = await uploadProofImage(subId, rawProof);
       proofPath = uploaded.path;
       if (uploaded.kind === 'uploaded') uploadedProofs += 1;
       else externalProofUrls += 1;
     }
+    const memberMatch = matchMember(s);
     submissionRows.push({
       id: subId,
+      member_id: memberMatch.id,
+      member_match_status: memberMatch.status,
       student_name: String(s.studentName ?? ''),
       student_id: s.studentId ? String(s.studentId) : null,
       student_email: String(s.studentEmail ?? ''),
@@ -220,7 +287,7 @@ async function main(): Promise<void> {
 
   await upsertRows('old_transcript_entries', (backup.collections.oldTranscriptEntries || []).map(t => ({
     id: String(t._docId ?? t.id),
-    member_id: String(t.memberId ?? ''),
+    member_id: t.memberId ? String(t.memberId) : null,
     student_id: t.studentId ? String(t.studentId) : null,
     student_name: String(t.studentName ?? ''),
     source_year: String(t.sourceYear ?? ''),
@@ -267,6 +334,16 @@ async function main(): Promise<void> {
     };
   }), 'archive_id');
 
+  await upsertRows('public_directory', (backup.collections.publicDirectory || []).map(d => ({
+    id: String(d._docId ?? d.id),
+    document: d
+  })), 'id');
+
+  await upsertRows('app_migrations', (backup.collections.appMigrations || []).map(m => ({
+    id: String(m._docId ?? m.id),
+    document: m
+  })), 'id');
+
   await upsertRows('audit_logs', (backup.collections.auditLogs || []).map(l => ({
     id: String(l._docId ?? l.id),
     action: String(l.action ?? ''),
@@ -285,7 +362,9 @@ async function main(): Promise<void> {
     ['events', backup.checksums.counts.events || 0, 'events'],
     ['officers', backup.checksums.counts.officers || 0, 'officers'],
     ['deletedMembers', backup.checksums.counts.deletedMembers || 0, 'deleted_members'],
-    ['auditLogs', backup.checksums.counts.auditLogs || 0, 'audit_logs']
+    ['auditLogs', backup.checksums.counts.auditLogs || 0, 'audit_logs'],
+    ['appMigrations', backup.checksums.counts.appMigrations || 0, 'app_migrations'],
+    ['publicDirectory', backup.checksums.counts.publicDirectory || 0, 'public_directory']
   ];
   let allMatch = true;
   for (const [label, expected, table] of checks) {
@@ -307,6 +386,14 @@ async function main(): Promise<void> {
   if (!hoursOk) allMatch = false;
   console.log(`  ${hoursOk ? 'OK  ' : 'FAIL'} submissions.hours sum: backup=${expectedHoursSum}, supabase=${supabaseHoursSum}`);
 
+  const matchCounts = submissionRows.reduce<Record<string, number>>((acc, row) => {
+    const key = String(row.member_match_status);
+    acc[key] = (acc[key] || 0) + 1;
+    return acc;
+  }, {});
+  console.log(`  Submission-to-member link report: ${JSON.stringify(matchCounts)}`);
+  if ((matchCounts.ambiguous || 0) > 0) console.warn('Some submissions have ambiguous student matches; they remain unlinked rather than being assigned incorrectly.');
+  if ((matchCounts.unmatched || 0) > 0) console.warn('Some submissions have no unique roster match; original student ID/email/name are preserved for manual review.');
   console.log(`  Proof images uploaded to Supabase Storage: ${uploadedProofs}`);
   console.log(`  External proof URLs preserved: ${externalProofUrls}`);
 

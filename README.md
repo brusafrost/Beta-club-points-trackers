@@ -133,3 +133,17 @@ Push to `main` to run the included [`deploy.yml`](./.github/workflows/deploy.yml
 - **Database**: Firebase Cloud Firestore
 - **Browser storage**: LocalStorage for the client session; IndexedDB for offline photo slip caching
 - **Authentication**: Student ID lookup and client-side officer passcode only; Firebase Authentication is not configured
+
+
+## Firebase to Supabase migration (safe, isolated import)
+
+The migration destination is the private-purpose schema `beta_firebase_import`; it does not overwrite the existing `public` tables.
+
+1. In Supabase Dashboard, open **Project Settings → API → Exposed schemas** (Data API settings) and add `beta_firebase_import`. The import script uses PostgREST `Content-Profile` / `Accept-Profile` headers to address that schema.
+2. Keep RLS enabled on every table. No anon/authenticated policies are created. The importer must run only on a trusted local machine with the Supabase service-role key in an environment variable; never commit the key or put it in browser code.
+3. Create a complete Firebase backup first. The exporter is read-only and includes members, submissions, meeting awards, old transcript entries, events, officers, deleted members, audit logs, appMigrations, publicDirectory, config/main, and detached submission proofs. It saves a checkpoint if Firestore quota is exhausted; do not import a checkpoint or partial export.
+4. Set `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and optionally `SUPABASE_DB_SCHEMA=beta_firebase_import`, then run the importer with the completed backup file. The importer preflights all eleven tables and confirms the proof bucket is private before writing.
+5. The importer preserves Firebase document IDs, reports exact table counts and aggregate totals, validates meeting-award references, stores historical unmatched transcript rows without inventing a member link, and links submissions only when student ID, email, or unique name gives one unambiguous roster match. Ambiguous/unmatched submissions remain explicitly marked for review.
+6. Do not switch the live website until the report is fully successful and all unmatched/ambiguous submissions and proof exceptions have been reviewed.
+
+The script is idempotent for repeated upserts, but it does not delete target rows. A target count greater than the source count is a failed verification, not a reason to delete records automatically.
