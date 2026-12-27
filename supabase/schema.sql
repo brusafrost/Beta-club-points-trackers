@@ -89,7 +89,7 @@ create index if not exists idx_meeting_awards_timestamp_desc on beta_firebase_im
 -- 5. Legacy / prior-year transcript entries
 create table if not exists beta_firebase_import.old_transcript_entries (
   id text primary key,
-  member_id text not null,
+  member_id text,
   student_id text,
   student_name text not null default '',
   source_year text not null default '',
@@ -178,7 +178,6 @@ alter table beta_firebase_import.events enable row level security;
 alter table beta_firebase_import.officers enable row level security;
 alter table beta_firebase_import.deleted_members enable row level security;
 alter table beta_firebase_import.audit_logs enable row level security;
-alter table beta_firebase_import.app_migrations enable row level security;
 
 -- Custom-schema Data API access. RLS remains enabled and no user policies are created.
 grant usage on schema beta_firebase_import to anon, authenticated, service_role;
