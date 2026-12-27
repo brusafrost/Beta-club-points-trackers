@@ -19,6 +19,8 @@ interface BackupPayload {
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const BACKUP_FILE = process.argv[2] || '';
+const DB_SCHEMA = process.env.SUPABASE_DB_SCHEMA || 'beta_firebase_import';
+if (!/^[a-z][a-z0-9_]*$/.test(DB_SCHEMA)) throw new Error('Invalid SUPABASE_DB_SCHEMA.');
 
 if (!SUPABASE_URL || !SERVICE_KEY || !BACKUP_FILE) {
   console.error(
@@ -29,7 +31,9 @@ if (!SUPABASE_URL || !SERVICE_KEY || !BACKUP_FILE) {
 
 const authHeaders = {
   apikey: SERVICE_KEY,
-  Authorization: `Bearer ${SERVICE_KEY}`
+  Authorization: `Bearer ${SERVICE_KEY}`,
+  'Content-Profile': DB_SCHEMA,
+  'Accept-Profile': DB_SCHEMA
 };
 
 function toNullableNumber(value: unknown): number | null {
@@ -139,7 +143,19 @@ async function sumNumericColumn(table: string, column: string): Promise<number> 
 
 async function main(): Promise<void> {
   const backup = JSON.parse(readFileSync(BACKUP_FILE, 'utf8')) as BackupPayload;
-  console.log(`Importing backup from ${backup.sourceProjectId} (${backup.exportedAt})...`);
+  console.log(`Importing backup from ${backup.sourceProjectId} (${backup.exportedAt}) into schema ${DB_SCHEMA}...`);
+  if (backup.partial === true || (backup.completedCollections && backup.completedCollections.length)) {
+    throw new Error('This appears to be a checkpoint/partial backup, not a completed final backup. Refusing import.');
+  }
+  const requiredCollections = ['members','submissions','meetingPointAwards','oldTranscriptEntries','events','officers','deletedMembers','auditLogs','appMigrations'];
+  for (const name of requiredCollections) {
+    if (!Array.isArray(backup.collections?.[name]) || typeof backup.checksums?.counts?.[name] !== 'number') {
+      throw new Error(`Backup is missing completed collection/checksum: ${name}. Refusing import.`);
+    }
+    if (backup.collections[name].length !== backup.checksums.counts[name]) {
+      throw new Error(`Backup checksum mismatch inside file for ${name}. Refusing import.`);
+    }
+  }
 
   if (backup.config) {
     await upsertRows('app_config', [{
@@ -171,6 +187,33 @@ async function main(): Promise<void> {
   }));
   await upsertRows('members', members, 'id');
 
+  const memberIdSet = new Set(members.map(m => String(m.id)));
+  const deletedMemberIdSet = new Set((backup.collections.deletedMembers || []).map(d => String(d.id ?? d._docId ?? '')));
+  for (const row of [...(backup.collections.meetingPointAwards || []), ...(backup.collections.oldTranscriptEntries || [])]) {
+    const linkedId = String(row.memberId ?? '');
+    if (linkedId && !memberIdSet.has(linkedId) && !deletedMemberIdSet.has(linkedId)) {
+      throw new Error(`Broken member relationship in Firebase backup: ${row._docId ?? row.id} references missing member ${linkedId}. Refusing import.`);
+    }
+  }
+
+  const memberRows = members;
+  const normalize = (value: unknown) => String(value ?? '').trim().toLocaleLowerCase('en-US');
+  const matchMember = (submission: Record<string, unknown>): { id: string | null; status: string } => {
+    const studentId = normalize(submission.studentId);
+    const email = normalize(submission.studentEmail);
+    const name = normalize(submission.studentName);
+    const byStudentId = studentId ? memberRows.filter(m => normalize(m.student_id) === studentId) : [];
+    if (byStudentId.length === 1) return { id: String(byStudentId[0].id), status: 'matched_student_id' };
+    if (byStudentId.length > 1) return { id: null, status: 'ambiguous' };
+    const byEmail = email ? memberRows.filter(m => normalize(m.email) === email) : [];
+    if (byEmail.length === 1) return { id: String(byEmail[0].id), status: 'matched_email' };
+    if (byEmail.length > 1) return { id: null, status: 'ambiguous' };
+    const byName = name ? memberRows.filter(m => normalize(m.name) === name) : [];
+    if (byName.length === 1) return { id: String(byName[0].id), status: 'matched_name' };
+    if (byName.length > 1) return { id: null, status: 'ambiguous' };
+    return { id: null, status: 'unmatched' };
+  };
+
   const submissionRows: Array<Record<string, unknown>> = [];
   let uploadedProofs = 0;
   let externalProofUrls = 0;
@@ -187,8 +230,11 @@ async function main(): Promise<void> {
       if (uploaded.kind === 'uploaded') uploadedProofs += 1;
       else externalProofUrls += 1;
     }
+    const memberMatch = matchMember(s);
     submissionRows.push({
       id: subId,
+      member_id: memberMatch.id,
+      member_match_status: memberMatch.status,
       student_name: String(s.studentName ?? ''),
       student_id: s.studentId ? String(s.studentId) : null,
       student_email: String(s.studentEmail ?? ''),
@@ -267,6 +313,11 @@ async function main(): Promise<void> {
     };
   }), 'archive_id');
 
+  await upsertRows('app_migrations', (backup.collections.appMigrations || []).map(m => ({
+    id: String(m._docId ?? m.id),
+    document: m
+  })), 'id');
+
   await upsertRows('audit_logs', (backup.collections.auditLogs || []).map(l => ({
     id: String(l._docId ?? l.id),
     action: String(l.action ?? ''),
@@ -285,7 +336,8 @@ async function main(): Promise<void> {
     ['events', backup.checksums.counts.events || 0, 'events'],
     ['officers', backup.checksums.counts.officers || 0, 'officers'],
     ['deletedMembers', backup.checksums.counts.deletedMembers || 0, 'deleted_members'],
-    ['auditLogs', backup.checksums.counts.auditLogs || 0, 'audit_logs']
+    ['auditLogs', backup.checksums.counts.auditLogs || 0, 'audit_logs'],
+    ['appMigrations', backup.checksums.counts.appMigrations || 0, 'app_migrations']
   ];
   let allMatch = true;
   for (const [label, expected, table] of checks) {
@@ -307,6 +359,10 @@ async function main(): Promise<void> {
   if (!hoursOk) allMatch = false;
   console.log(`  ${hoursOk ? 'OK  ' : 'FAIL'} submissions.hours sum: backup=${expectedHoursSum}, supabase=${supabaseHoursSum}`);
 
+  const matchCounts = submissionRows.reduce((acc, row) => { acc[String(row.member_match_status)] = (acc[String(row.member_match_status)] || 0) + 1; return acc; }, {} as Record<string, number>);
+  console.log(`  Submission-to-member link report: ${JSON.stringify(matchCounts)}`);
+  if ((matchCounts.ambiguous || 0) > 0) console.warn('Some submissions have ambiguous student matches; they remain unlinked rather than being assigned incorrectly.');
+  if ((matchCounts.unmatched || 0) > 0) console.warn('Some submissions have no unique roster match; original student ID/email/name are preserved for manual review.');
   console.log(`  Proof images uploaded to Supabase Storage: ${uploadedProofs}`);
   console.log(`  External proof URLs preserved: ${externalProofUrls}`);
 
