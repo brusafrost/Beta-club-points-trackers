@@ -33,7 +33,9 @@ if (!SUPABASE_URL || !SERVICE_KEY || !BACKUP_FILE) {
 
 const authHeaders = {
   apikey: SERVICE_KEY,
-  Authorization: `Bearer ${SERVICE_KEY}`,
+  Authorization: `Bearer ${SERVICE_KEY}`
+};
+const schemaHeaders = {
   'Content-Profile': DB_SCHEMA,
   'Accept-Profile': DB_SCHEMA
 };
@@ -98,6 +100,7 @@ async function upsertRows(table: string, rows: Array<Record<string, unknown>>, o
       method: 'POST',
       headers: {
         ...authHeaders,
+        ...schemaHeaders,
         'Content-Type': 'application/json',
         Prefer: 'resolution=merge-duplicates,return=minimal'
       },
@@ -113,7 +116,7 @@ async function upsertRows(table: string, rows: Array<Record<string, unknown>>, o
 async function countRows(table: string): Promise<number> {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}?select=*`, {
     method: 'HEAD',
-    headers: { ...authHeaders, Prefer: 'count=exact' }
+    headers: { ...authHeaders, ...schemaHeaders, Prefer: 'count=exact' }
   });
   if (!res.ok) throw new Error(`Count check failed for ${table} (${res.status})`);
   const range = res.headers.get('content-range') || '*/0';
@@ -127,7 +130,7 @@ async function sumNumericColumn(table: string, column: string): Promise<number> 
   while (true) {
     const res = await fetch(
       `${SUPABASE_URL}/rest/v1/${table}?select=${encodeURIComponent(column)}&offset=${offset}&limit=${pageSize}`,
-      { headers: authHeaders }
+      { headers: { ...authHeaders, ...schemaHeaders } }
     );
     if (!res.ok) {
       const body = await res.text();
@@ -143,12 +146,24 @@ async function sumNumericColumn(table: string, column: string): Promise<number> 
   return Math.round(total * 100) / 100;
 }
 
+async function verifyImportTarget(): Promise<void> {
+  const tables = ['app_config','members','submissions','meeting_point_awards','old_transcript_entries','events','officers','deleted_members','audit_logs','app_migrations'];
+  for (const table of tables) {
+    await countRows(table); // Confirms the custom schema is exposed and the table is reachable before any writes.
+  }
+  const bucketRes = await fetch(`${SUPABASE_URL}/storage/v1/bucket/submission-proofs`, { headers: authHeaders });
+  if (!bucketRes.ok) throw new Error(`Required Storage bucket submission-proofs is unavailable (${bucketRes.status}).`);
+  const bucket = await bucketRes.json() as { public?: boolean };
+  if (bucket.public !== false) throw new Error('submission-proofs bucket must remain private. Refusing import.');
+}
+
 async function main(): Promise<void> {
   const backup = JSON.parse(readFileSync(BACKUP_FILE, 'utf8')) as BackupPayload;
   console.log(`Importing backup from ${backup.sourceProjectId} (${backup.exportedAt}) into schema ${DB_SCHEMA}...`);
   if (backup.partial === true || (backup.completedCollections && backup.completedCollections.length)) {
     throw new Error('This appears to be a checkpoint/partial backup, not a completed final backup. Refusing import.');
   }
+  await verifyImportTarget();
   const requiredCollections = ['members','submissions','meetingPointAwards','oldTranscriptEntries','events','officers','deletedMembers','auditLogs','appMigrations'];
   for (const name of requiredCollections) {
     if (!Array.isArray(backup.collections?.[name]) || typeof backup.checksums?.counts?.[name] !== 'number') {
