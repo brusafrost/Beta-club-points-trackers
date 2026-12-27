@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 interface BackupPayload {
   exportedAt: string;
   sourceProjectId: string;
+  partial?: boolean;
+  completedCollections?: string[];
   checksums: {
     counts: Record<string, number>;
     hasConfig?: boolean;
