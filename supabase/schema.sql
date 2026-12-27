@@ -159,7 +159,13 @@ create table if not exists beta_firebase_import.app_migrations (
   document jsonb not null default '{}'::jsonb
 );
 
--- 11. Storage bucket for detached proof images (private by default)
+-- 11. Public directory projection (grade buckets and metadata)
+create table if not exists beta_firebase_import.public_directory (
+  id text primary key,
+  document jsonb not null default '{}'::jsonb
+);
+
+-- 12. Storage bucket for detached proof images (private by default)
 insert into storage.buckets (id, name, public)
 values ('submission-proofs', 'submission-proofs', false)
 on conflict (id) do nothing;
@@ -185,3 +191,4 @@ grant all on all tables in schema beta_firebase_import to anon, authenticated, s
 alter default privileges for role postgres in schema beta_firebase_import
   grant all on tables to anon, authenticated, service_role;
 alter table beta_firebase_import.app_migrations enable row level security;
+alter table beta_firebase_import.public_directory enable row level security;
