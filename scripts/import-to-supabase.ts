@@ -193,7 +193,8 @@ async function main(): Promise<void> {
   const deletedMemberIdSet = new Set((backup.collections.deletedMembers || []).map(d => String(d.id ?? d._docId ?? '')));
   for (const row of [...(backup.collections.meetingPointAwards || []), ...(backup.collections.oldTranscriptEntries || [])]) {
     const linkedId = String(row.memberId ?? '');
-    if (linkedId && !memberIdSet.has(linkedId) && !deletedMemberIdSet.has(linkedId)) {
+    if (!linkedId) throw new Error(`Missing memberId relationship in Firebase record ${row._docId ?? row.id}. Refusing import.`);
+    if (!memberIdSet.has(linkedId) && !deletedMemberIdSet.has(linkedId)) {
       throw new Error(`Broken member relationship in Firebase backup: ${row._docId ?? row.id} references missing member ${linkedId}. Refusing import.`);
     }
   }
@@ -226,6 +227,9 @@ async function main(): Promise<void> {
       || backup.submissionProofs?.[subId]?.proofUrl
       || '';
     let proofPath = '';
+    if (s.hasProof === true && !rawProof) {
+      throw new Error(`Submission ${subId} is marked as having proof, but no inline or detached proof was exported. Refusing import to avoid silently losing evidence.`);
+    }
     if (rawProof) {
       const uploaded = await uploadProofImage(subId, rawProof);
       proofPath = uploaded.path;
