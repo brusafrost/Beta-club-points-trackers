@@ -15,6 +15,7 @@ import {
 import { db } from '../src/firebase.ts';
 
 const PAGE_SIZE = 25;
+const SUBMISSIONS_PAGE_SIZE = 10;
 const COLLECTIONS = [
   'members',
   'submissions',
@@ -99,8 +100,10 @@ async function exportCollectionIncrementally(name: BackupCollection, state: Back
   let cursor = state.cursors[name] ?? null;
   let rows: DocRecord[] = state.collections[name] || [];
 
+  const pageSize = name === 'submissions' ? SUBMISSIONS_PAGE_SIZE : PAGE_SIZE;
+
   while (true) {
-    let q = query(collection(db, name), orderBy(documentId()), limit(PAGE_SIZE));
+    let q = query(collection(db, name), orderBy(documentId()), limit(pageSize));
     if (cursor) q = query(q, startAfter(cursor));
 
     let snap;
@@ -132,7 +135,7 @@ async function exportCollectionIncrementally(name: BackupCollection, state: Back
     state.cursors[name] = cursor;
     saveCheckpoint(state);
 
-    if (snap.size < PAGE_SIZE) {
+    if (snap.size < pageSize) {
       state.completedCollections.push(name);
       saveCheckpoint(state);
       console.log(`  ${name}: ${rows.length} records (complete)`);
@@ -155,7 +158,8 @@ async function main(): Promise<void> {
     );
   }
 
-  const shouldResume = process.env.RESUME_BACKUP === '1' && existsSync(CHECKPOINT_PATH);
+  const forceFresh = process.env.FRESH_BACKUP === '1';
+  const shouldResume = !forceFresh && existsSync(CHECKPOINT_PATH);
   let state: BackupState;
   if (shouldResume) {
     state = JSON.parse(readFileSync(CHECKPOINT_PATH, 'utf8')) as BackupState;
@@ -193,8 +197,10 @@ async function main(): Promise<void> {
       if (isQuotaError(error)) {
         state.partial = true;
         state.stoppedReason = 'Quota exhausted while reading config/main.';
-        saveCheckpoint(state);
-        throw new Error(`${state.stoppedReason} Wait for quota reset and retry.`);
+        if (state.completedCollections.length > 0) {
+          saveCheckpoint(state);
+        }
+        throw new Error(`${state.stoppedReason} Existing progress was not overwritten. Wait for quota reset and retry.`);
       }
       throw error;
     }
