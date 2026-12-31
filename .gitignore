@@ -8,7 +8,4 @@ coverage/
 !.env.example
 backups/
 migration-report-*.json
-scripts/export-firebase-backup.ts
-scripts/import-to-supabase.ts
-scripts/verify-supabase-migration.ts
 
