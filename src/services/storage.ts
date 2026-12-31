@@ -13,6 +13,8 @@ import { createBatchApprovalPlan } from '../utils/batchApprovalPlan';
 import { parsePublicDirectoryEntries, PUBLIC_DIRECTORY_BUCKETS, PUBLIC_DIRECTORY_VERSION, syncPublicDirectoryMembers, toPublicDirectoryEntry, type PublicDirectoryEntry } from './publicDirectory';
 import { deleteSubmissionProof, hasSubmissionProof, saveSubmissionProof } from './submissionProofs';
 import { ProofImageStore } from './imageStore';
+import { USE_SUPABASE } from '../supabase';
+import { setSupabaseOfficerToken, SupabaseBackend } from './supabaseBackend';
 
 // Local cache
 let localMembers: Member[] = [];
@@ -236,6 +238,22 @@ export class BetaStorage {
   }
 
   public static async initialize(force = false): Promise<void> {
+    if (USE_SUPABASE) {
+      if (!force) {
+        const sessionCached = getSessionCache<AppConfig>('config');
+        if (sessionCached) {
+          localConfig = sessionCached;
+          triggerChange();
+          return;
+        }
+      }
+      const cfg = await SupabaseBackend.getPublicConfig();
+      localConfig = { ...cfg, pointCap: 40 };
+      setSessionCache('config', localConfig);
+      setPersistentPublicCache('config-public-v1', toPublicConfig(localConfig));
+      triggerChange();
+      return;
+    }
     if (!force) {
       const sessionCached = getSessionCache<AppConfig>('config');
       if (sessionCached) {
@@ -361,6 +379,22 @@ export class BetaStorage {
         pageState.hasMore = cached.hasMore;
         pageState.page += 1;
         if (memberScope === `member:${memberId}`) this.appendStudentHistory(collectionName, cached.rows);
+        return;
+      }
+
+      if (USE_SUPABASE) {
+        const offset = pageState.page * STUDENT_HISTORY_PAGE_SIZE;
+        const page = await SupabaseBackend.getStudentHistoryPage<Submission | MeetingPointAward | OldTranscriptEntry>(
+          memberId,
+          collectionName,
+          STUDENT_HISTORY_PAGE_SIZE,
+          offset
+        );
+        pageState.cursor = String(offset + page.rows.length);
+        pageState.hasMore = page.hasMore;
+        pageState.page += 1;
+        setSessionCache(cacheKey, { rows: page.rows, cursor: pageState.cursor, hasMore: pageState.hasMore });
+        if (memberScope === `member:${memberId}`) this.appendStudentHistory(collectionName, page.rows);
         return;
       }
 
@@ -589,6 +623,14 @@ export class BetaStorage {
       pendingSubmissionsHaveMore = true;
     }
     if (!pendingSubmissionsHaveMore) return { hasMore: false, loaded: 0 };
+    if (USE_SUPABASE) {
+      const offset = localSubmissions.filter(s => s.status === 'Pending').length;
+      const page = await SupabaseBackend.officerGetSubmissionsPage('Pending', 25, force ? 0 : offset);
+      pendingSubmissionsHaveMore = page.hasMore;
+      localSubmissions = [...localSubmissions, ...page.rows.filter(s => !localSubmissions.some(e => e.id === s.id))];
+      triggerChange();
+      return { hasMore: page.hasMore, loaded: page.rows.length };
+    }
     const key = `officer-pending-${pendingSubmissionCursor || 'start'}`;
     const cached = force ? null : getSessionCache<{ submissions: Submission[]; hasMore: boolean; cursor?: string }>(key);
     if (cached) {
@@ -644,6 +686,13 @@ export class BetaStorage {
       officerRosterHasMore = true;
     }
     if (!officerRosterHasMore) return { members: [], hasMore: false };
+    if (USE_SUPABASE) {
+      const page = await SupabaseBackend.officerGetRosterPage(25, force ? 0 : localMembers.length);
+      officerRosterHasMore = page.hasMore;
+      localMembers = [...localMembers, ...page.rows.filter(m => !localMembers.some(e => e.id === m.id))];
+      triggerChange();
+      return { members: page.rows, hasMore: page.hasMore };
+    }
     const key = `officer-roster-${officerRosterCursor ? `${officerRosterCursor.name}:${officerRosterCursor.id}` : 'start'}`;
     const cached = force ? null : getSessionCache<{ members: Member[]; hasMore: boolean; cursor?: { name: string; id: string } }>(key);
     if (cached) {
@@ -688,6 +737,13 @@ export class BetaStorage {
 
   public static loadStudentEvents(force = false): Promise<EventItem[]> {
     return coalesceInFlight(inFlightReads.studentEvents, 'student-events', async () => {
+      if (USE_SUPABASE) {
+        const events = await SupabaseBackend.getStudentEvents();
+        localEvents = events;
+        setPersistentPublicCache('student-events-v1', events);
+        triggerChange();
+        return events;
+      }
       const cached = force ? null : getPersistentPublicCache<EventItem[]>('student-events-v1');
       if (cached && Array.isArray(cached)) {
         localEvents = cached;
@@ -744,6 +800,18 @@ export class BetaStorage {
       return;
     }
     if (force) clearSessionCache('catalogs');
+    if (USE_SUPABASE) {
+      const [events, officersPage] = await Promise.all([
+        SupabaseBackend.getStudentEvents(),
+        SupabaseBackend.officerGetAdminPage<Officer>('officers', 100, 0)
+      ]);
+      catalogCache = { events, officers: officersPage.rows };
+      localEvents = events;
+      localOfficers = officersPage.rows;
+      setSessionCache('catalogs', catalogCache);
+      triggerChange();
+      return;
+    }
     const pageSize = Math.min(25, Math.floor(getSessionReadBudget().remaining / 2));
     if (pageSize < 1) throw new Error('The Firestore read budget does not have room for both catalogs.');
     const [events, officers] = await Promise.all([
@@ -774,6 +842,26 @@ export class BetaStorage {
     collectionName: 'deletedMembers' | 'auditLogs' | 'meetingPointAwards' | 'oldTranscriptEntries',
     force = false
   ): Promise<PageLoadResult> {
+    if (USE_SUPABASE) {
+      const current = collectionName === 'deletedMembers' ? localDeletedMembers
+        : collectionName === 'auditLogs' ? localAuditLogs
+        : collectionName === 'meetingPointAwards' ? localMeetingPointAwards
+        : localOldTranscriptEntries;
+      const offset = force ? 0 : current.length;
+      const page = await SupabaseBackend.officerGetAdminPage(collectionName, 25, offset);
+      adminHasMore[collectionName] = page.hasMore;
+      if (collectionName === 'deletedMembers') {
+        localDeletedMembers = force ? (page.rows as DeletedMember[]) : [...localDeletedMembers, ...(page.rows as DeletedMember[])];
+      } else if (collectionName === 'auditLogs') {
+        localAuditLogs = force ? (page.rows as AuditLog[]) : mergeById(localAuditLogs, page.rows as AuditLog[]);
+      } else if (collectionName === 'meetingPointAwards') {
+        localMeetingPointAwards = force ? (page.rows as MeetingPointAward[]) : mergeById(localMeetingPointAwards, page.rows as MeetingPointAward[]);
+      } else {
+        localOldTranscriptEntries = force ? (page.rows as OldTranscriptEntry[]) : mergeById(localOldTranscriptEntries, page.rows as OldTranscriptEntry[]);
+      }
+      triggerChange();
+      return { hasMore: page.hasMore, loaded: page.rows.length };
+    }
     return coalesceInFlight(
       inFlightReads.adminPages,
       collectionName,
@@ -856,6 +944,15 @@ export class BetaStorage {
   public static getMembers(): Member[] { return [...localMembers]; }
   public static getStudentDirectory(): PublicDirectoryEntry[] { return [...localPublicDirectory]; }
   public static loadStudentDirectory(force = false): Promise<PublicDirectoryEntry[]> {
+    if (USE_SUPABASE) {
+      return coalesceInFlight(inFlightReads.studentDirectories, 'student-directory', async () => {
+        const entries = await SupabaseBackend.getStudentDirectory();
+        localPublicDirectory = entries;
+        localPublicDirectoryLoaded = true;
+        triggerChange();
+        return entries;
+      });
+    }
     if (!force) {
       const sessionCached = getSessionCache<PublicDirectoryEntry[]>('student-directory-v1');
       if (sessionCached) {
@@ -934,6 +1031,15 @@ export class BetaStorage {
   public static getMeetingPointAwards(): MeetingPointAward[] { return [...localMeetingPointAwards]; }
   public static loadOfficerHistoricalSubmissions(): Promise<{ hasMore: boolean; loaded: number }> {
     if (!officerHistoricalSubmissionsHasMore) return Promise.resolve({ hasMore: false, loaded: 0 });
+    if (USE_SUPABASE) {
+      return SupabaseBackend.officerGetSubmissionsPage('HISTORICAL', 25, officerHistoricalSubmissions.length).then(page => {
+        officerHistoricalSubmissionsHasMore = page.hasMore;
+        officerHistoricalSubmissions = mergeById(officerHistoricalSubmissions, page.rows);
+        localSubmissions = mergeById(localSubmissions, page.rows);
+        triggerChange();
+        return { hasMore: page.hasMore, loaded: page.rows.length };
+      });
+    }
     if (officerHistoricalSubmissionsPromise) return officerHistoricalSubmissionsPromise;
     const cacheKey = `officer-history-${officerHistoricalSubmissionsCursor || 'start'}`;
     const cached = getSessionCache<{ rows: Submission[]; hasMore: boolean; cursor?: string }>(cacheKey);
@@ -1070,6 +1176,14 @@ export class BetaStorage {
 
   // ---- CONFIG ----
   public static async updateConfig(newConfig: Partial<AppConfig>): Promise<AppConfig> {
+    if (USE_SUPABASE) {
+      const updated = await SupabaseBackend.officerUpdateConfig(newConfig);
+      localConfig = { ...updated, pointCap: 40 };
+      setSessionCache('config', localConfig);
+      setPersistentPublicCache('config-public-v1', toPublicConfig(localConfig));
+      triggerChange();
+      return localConfig;
+    }
     const updated = { ...localConfig, ...newConfig, pointCap: 40 };
     await setDoc(doc(db, 'config', 'main'), updated);
     localConfig = updated;
@@ -1081,6 +1195,13 @@ export class BetaStorage {
 
   // ---- OFFICERS ----
   public static addOfficer(officer: Officer): void {
+    if (USE_SUPABASE) {
+      void SupabaseBackend.officerAddOfficer(officer).then(() => {
+        localOfficers = [...localOfficers.filter(existing => existing.email !== officer.email), officer];
+        triggerChange();
+      }).catch(error => console.error('Could not save officer profile:', error));
+      return;
+    }
     void setDoc(doc(db, 'officers', officer.email), officer).then(() => {
       localOfficers = [...localOfficers.filter(existing => existing.email !== officer.email), officer];
       saveCatalogCache({ events: localEvents, officers: localOfficers });
@@ -1088,6 +1209,13 @@ export class BetaStorage {
     }).catch(error => console.error('Could not save officer profile:', error));
   }
   public static removeOfficer(email: string): void {
+    if (USE_SUPABASE) {
+      void SupabaseBackend.officerRemoveOfficer(email).then(() => {
+        localOfficers = localOfficers.filter(officer => officer.email !== email);
+        triggerChange();
+      }).catch(error => console.error('Could not remove officer profile:', error));
+      return;
+    }
     void deleteDoc(doc(db, 'officers', email)).then(() => {
       localOfficers = localOfficers.filter(officer => officer.email !== email);
       saveCatalogCache({ events: localEvents, officers: localOfficers });
@@ -1099,6 +1227,12 @@ export class BetaStorage {
   public static async addEvent(evt: Omit<EventItem, 'id'>): Promise<EventItem> {
     const id = `evt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const newEvent = { ...evt, id };
+    if (USE_SUPABASE) {
+      const saved = await SupabaseBackend.officerAddEvent(newEvent);
+      localEvents = [...localEvents, saved];
+      triggerChange();
+      return saved;
+    }
     await setDoc(doc(db, 'events', id), newEvent);
     localEvents = [...localEvents, newEvent];
     saveCatalogCache({ events: localEvents, officers: localOfficers });
@@ -1108,6 +1242,14 @@ export class BetaStorage {
   public static async updateEvent(id: string, type: EventItem['type'], description: string): Promise<{ success: boolean; preserved?: number; error?: string }> {
     const event = localEvents.find(item => item.id === id);
     if (!event) return { success: false, error: 'Event category not found.' };
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerUpdateEvent(id, type, description);
+      if (res.success) {
+        localEvents = localEvents.map(item => item.id === id ? { ...item, type, description: description.trim() } : item);
+        triggerChange();
+      }
+      return res;
+    }
     const result = await updateEventCategory(db, event, type, description);
     if (result.success) {
       localEvents = localEvents.map(item => item.id === id ? { ...item, type, description: description.trim() } : item);
@@ -1120,6 +1262,14 @@ export class BetaStorage {
   public static async deleteEvent(id: string): Promise<{ success: boolean; preserved?: number; error?: string }> {
     const event = localEvents.find(item => item.id === id);
     if (!event) return { success: false, error: 'Event category not found.' };
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerDeleteEvent(id);
+      if (res.success) {
+        localEvents = localEvents.filter(item => item.id !== id);
+        triggerChange();
+      }
+      return res;
+    }
     const result = await deleteEventCategory(db, event);
     if (result.success) {
       localEvents = localEvents.filter(item => item.id !== id);
@@ -1134,18 +1284,40 @@ export class BetaStorage {
   public static getSession(): AuthSession | null {
     if (typeof window === 'undefined') return null;
     const s = localStorage.getItem('betaclub_auth_session_v3');
-    return s ? JSON.parse(s) : null;
+    const parsed = s ? (JSON.parse(s) as AuthSession) : null;
+    if (USE_SUPABASE && parsed?.isOfficer && parsed.token) {
+      setSupabaseOfficerToken(parsed.token);
+    }
+    return parsed;
   }
   public static saveSession(session: AuthSession): void {
     localStorage.setItem('betaclub_auth_session_v3', JSON.stringify(session));
+    if (USE_SUPABASE && session.isOfficer && session.token) {
+      setSupabaseOfficerToken(session.token);
+    }
   }
   public static clearSession(): void {
+    if (USE_SUPABASE) {
+      void SupabaseBackend.revokeOfficerSession();
+    }
     localStorage.removeItem('betaclub_auth_session_v3');
   }
 
   public static async loginStudent(studentId: string): Promise<{ success: boolean; member?: Member; error?: string; token?: string }> {
     if (!/^\d{9,10}$/.test(studentId.trim())) return { success: false, error: 'Student ID must contain 9 or 10 numbers.' };
     const normalizedId = studentId.trim();
+    if (USE_SUPABASE) {
+      try {
+        const res = await SupabaseBackend.loginStudent(normalizedId);
+        if (!res.success || !res.member) return res;
+        const session: AuthSession = { token: `tok-${Date.now()}`, email: res.member.email, isOfficer: false, memberId: res.member.id, name: res.member.name };
+        localMembers = [res.member];
+        this.saveSession(session);
+        return { success: true, member: res.member, token: session.token };
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : 'Could not check the roster.' };
+      }
+    }
     let matchingMembers: Member[];
     try {
       const snap = await trackedGetDocs(query(
@@ -1175,6 +1347,17 @@ export class BetaStorage {
   public static async loginOfficer(code: string): Promise<{ success: boolean; error?: string; token?: string }> {
     const enteredCode = String(code).replace(/\s+/g, '').toLowerCase();
     if (!enteredCode) return { success: false, error: 'Enter the officer code.' };
+    if (USE_SUPABASE) {
+      try {
+        const res = await SupabaseBackend.verifyOfficerCode(String(code).trim());
+        if (!res.success || !res.token) return { success: false, error: res.error || 'Invalid officer code' };
+        const session: AuthSession = { token: res.token, email: 'officer@school.edu', isOfficer: true, name: 'Officer' };
+        this.saveSession(session);
+        return { success: true, token: session.token };
+      } catch (error) {
+        return { success: false, error: error instanceof Error ? error.message : 'Could not verify officer access.' };
+      }
+    }
     try {
       // Read the latest saved code so a previous default or stale tab cache cannot bypass a code change.
       await this.initialize(true);
@@ -1193,6 +1376,14 @@ export class BetaStorage {
     const normalizedStudentId = studentId.trim();
     if (!/^\d{9,10}$/.test(studentId.trim())) {
       return { success: false, error: 'Student ID must contain 9 or 10 numbers.' };
+    }
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.registerMember(firstName, lastName, normalizedStudentId, email, gradeLevel);
+      if (res.success && res.member) {
+        localMembers = [res.member];
+        triggerChange();
+      }
+      return res;
     }
 
     const fullName = `${firstName} ${lastName}`.trim();
@@ -1273,6 +1464,23 @@ export class BetaStorage {
   public static async updateProfile(memberId: string, firstName: string, lastName: string, newEmail: string, gradeLevel?: number, studentId?: string): Promise<{ success: boolean; error?: string }> {
     const member = localMembers.find(m => m.id === memberId);
     if (!member) return { success: false, error: 'Member not found.' };
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.updateStudentProfile(
+        memberId,
+        studentId || member.studentId || '',
+        firstName,
+        lastName,
+        newEmail,
+        gradeLevel
+      );
+      if (res.success) {
+        localMembers = localMembers.map(m =>
+          m.id === memberId ? { ...m, firstName, lastName, name: `${firstName} ${lastName}`.trim(), email: newEmail.trim().toLowerCase(), gradeLevel: gradeLevel ?? m.gradeLevel } : m
+        );
+        triggerChange();
+      }
+      return res;
+    }
     if (studentId && !/^\d{9,10}$/.test(studentId.trim())) return { success: false, error: 'Student ID must contain 9 or 10 numbers.' };
     const duplicate = studentId && localMembers.some(m => m.id !== memberId && m.studentId === studentId.trim());
     if (duplicate) return { success: false, error: 'Student ID already belongs to another member.' };
@@ -1313,6 +1521,14 @@ export class BetaStorage {
   }
 
   public static async setMemberTotalPoints(memberId: string, desiredTotal: number): Promise<{ success: boolean; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerSetMemberTotalPoints(memberId, desiredTotal);
+      if (res.success) {
+        localMembers = localMembers.map(m => m.id === memberId ? { ...m, totalPoints: Math.round(Math.max(0, desiredTotal) * 100) / 100 } : m);
+        triggerChange();
+      }
+      return res;
+    }
     const member = this.getMemberById(memberId);
     if (!member) return { success: false, error: 'Member not found.' };
     if (!Number.isFinite(desiredTotal) || desiredTotal < 0) return { success: false, error: 'Enter a valid non-negative point total.' };
@@ -1354,6 +1570,14 @@ export class BetaStorage {
   }
 
   public static async awardBulkMeetingPoint(memberIds: string[], meetingName: string): Promise<{ success: boolean; awarded?: number; skipped?: number; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerAwardBulkMeetingPoint([...new Set(memberIds)], meetingName);
+      if (res.success) {
+        await this.loadOfficerRosterPage(true);
+        await this.loadOfficerAdminPage('meetingPointAwards', true);
+      }
+      return res;
+    }
     const uniqueMembers = [...new Set(memberIds)]
       .map(memberId => this.getMemberById(memberId))
       .filter((member): member is Member => !!member);
@@ -1373,6 +1597,13 @@ export class BetaStorage {
   }
 
   public static async updateMemberInline(id: string, field: 'firstName' | 'lastName' | 'email' | 'totalPoints' | 'gradeLevel', value: string | number): Promise<boolean> {
+    if (USE_SUPABASE) {
+      const ok = await SupabaseBackend.officerUpdateMemberInline(id, field, value);
+      if (ok) {
+        await this.loadOfficerRosterPage(true);
+      }
+      return ok;
+    }
     const member = localMembers.find(m => m.id === id);
     if (!member) return false;
     try {
@@ -1410,6 +1641,15 @@ export class BetaStorage {
   }
 
   public static async removeMember(id: string): Promise<{ success: boolean; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerRemoveMember(id);
+      if (res.success) {
+        localMembers = localMembers.filter(m => m.id !== id);
+        await this.loadOfficerAdminPage('deletedMembers', true);
+        triggerChange();
+      }
+      return res;
+    }
     const member = this.getMemberById(id);
     if (!member) return { success: false, error: 'Member not found.' };
     const archive: DeletedMember = { ...member, deletedAt: new Date().toISOString() };
@@ -1457,6 +1697,15 @@ export class BetaStorage {
   }
 
   public static async restoreMember(archiveId: string): Promise<{ success: boolean; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerRestoreMember(archiveId);
+      if (res.success) {
+        localDeletedMembers = localDeletedMembers.filter(d => (d.archiveId || `${d.id}-${d.deletedAt}`) !== archiveId);
+        await this.loadOfficerRosterPage(true);
+        triggerChange();
+      }
+      return res;
+    }
     const archive = localDeletedMembers.find(member => `${member.id}-${member.deletedAt}` === archiveId);
     if (!archive) return { success: false, error: 'Archived member not found.' };
     const { deletedAt, ...member } = archive;
@@ -1492,6 +1741,14 @@ export class BetaStorage {
   }
 
   public static async permanentlyDeleteArchivedMember(archiveId: string): Promise<{ success: boolean; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerPermanentlyDeleteArchivedMember(archiveId);
+      if (res.success) {
+        localDeletedMembers = localDeletedMembers.filter(d => (d.archiveId || `${d.id}-${d.deletedAt}`) !== archiveId);
+        triggerChange();
+      }
+      return res;
+    }
     const archive = localDeletedMembers.find(member => `${member.id}-${member.deletedAt}` === archiveId);
     if (!archive) return { success: false, error: 'Archived member not found.' };
     const remainingSubmissions = localSubmissions.filter(submission => submissionBelongsToMember(submission, archive));
@@ -1559,6 +1816,11 @@ export class BetaStorage {
       };
       importedMembers.push(member);
     }
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerBulkImportMembers(importedMembers as unknown as Array<Record<string, unknown>>);
+      await this.loadOfficerRosterPage(true);
+      return res;
+    }
     for (let offset = 0; offset < importedMembers.length; offset += 400) {
       const chunk = importedMembers.slice(offset, offset + 400);
       await runTransaction(db, async transaction => {
@@ -1575,8 +1837,26 @@ export class BetaStorage {
 
   // ---- SUBMISSIONS & POINTS ----
   public static async addSubmission(studentName: string, studentEmail: string, category: string, hours: number, date: string, assignedTo: string, proofUrl: string, comments?: string, studentId?: string): Promise<{ success: boolean; submission?: Submission; error?: string }> {
-    const calculatedPoints = Math.round(hours * localConfig.hoursRate * 10) / 10;
     const subId = `sub-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.submitServiceHours({
+        id: subId,
+        studentName: studentName.trim(),
+        studentId: studentId?.trim(),
+        studentEmail: studentEmail.toLowerCase().trim(),
+        category: category.trim(),
+        hours,
+        date,
+        assignedTo: assignedTo.trim() || 'Officer',
+        proofUrl: (proofUrl || '').trim(),
+        comments: comments ? comments.trim() : undefined
+      });
+      if (res.success && res.submission) {
+        upsertLocalSubmission(res.submission);
+      }
+      return res;
+    }
+    const calculatedPoints = Math.round(hours * localConfig.hoursRate * 10) / 10;
     const finalCategory = category.trim();
     const trimmedProof = (proofUrl || '').trim();
     const hasProof = trimmedProof.length > 0;
@@ -1621,6 +1901,11 @@ export class BetaStorage {
   public static async updateSubmissionOfficerNotes(subId: string, notes: string): Promise<{ success: boolean; error?: string }> {
     const sub = localSubmissions.find(s => s.id === subId);
     if (!sub) return { success: false, error: 'Not found' };
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerUpdateSubmissionNotes(subId, notes);
+      if (res.success) upsertLocalSubmission({ ...sub, officerNotes: notes });
+      return res;
+    }
     const updated = { ...sub, officerNotes: notes };
     try {
       await updateDoc(doc(db, 'submissions', subId), { officerNotes: notes });
@@ -1635,6 +1920,11 @@ export class BetaStorage {
   public static async updateSubmissionComments(subId: string, comments: string): Promise<{ success: boolean; error?: string }> {
     const sub = localSubmissions.find(s => s.id === subId);
     if (!sub) return { success: false, error: 'Not found' };
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.updateStudentSubmissionComment(subId, sub.studentId || '', comments);
+      if (res.success) upsertLocalSubmission({ ...sub, comments });
+      return res;
+    }
     const updated = { ...sub, comments };
     try {
       await updateDoc(doc(db, 'submissions', subId), { comments });
@@ -1647,6 +1937,14 @@ export class BetaStorage {
   }
 
   public static async deleteSubmission(subId: string): Promise<{ success: boolean; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerDeleteSubmission(subId);
+      if (res.success) {
+        void deleteSubmissionProof(subId);
+        removeLocalSubmission(subId);
+      }
+      return res;
+    }
     try {
       await deleteDoc(doc(db, 'submissions', subId));
       void deleteSubmissionProof(subId);
@@ -1693,6 +1991,17 @@ export class BetaStorage {
   }
 
   public static async approveSubmission(subId: string, customPoints?: number, notes?: string, activityType?: Submission['activityType']): Promise<{ success: boolean; actualPoints: number; capMsg?: string; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerApproveSubmission(subId, customPoints, notes, activityType);
+      if (res.success) {
+        const sub = localSubmissions.find(s => s.id === subId);
+        if (sub) {
+          upsertLocalSubmission({ ...sub, status: 'Approved', points: res.actualPoints, activityType: activityType ?? sub.activityType, officerNotes: notes ?? sub.officerNotes });
+        }
+        await this.loadOfficerRosterPage(true);
+      }
+      return res;
+    }
     const sub = localSubmissions.find(s => s.id === subId);
     if (!sub) return { success: false, actualPoints: 0, error: 'Not found' };
     if (sub.status !== 'Pending') return { success: false, actualPoints: 0, error: 'This submission is no longer pending.' };
@@ -1794,6 +2103,15 @@ export class BetaStorage {
   }
 
   public static async rejectSubmission(subId: string, notes?: string): Promise<{ success: boolean; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerRejectSubmission(subId, notes);
+      if (res.success) {
+        const sub = localSubmissions.find(s => s.id === subId);
+        if (sub) upsertLocalSubmission({ ...sub, status: 'Rejected', points: 0, officerNotes: notes ?? sub.officerNotes });
+        await this.loadOfficerRosterPage(true);
+      }
+      return res;
+    }
     const sub = localSubmissions.find(s => s.id === subId);
     if (!sub) return { success: false, error: 'Not found' };
     if (sub.status !== 'Pending' && sub.status !== 'Approved') {
@@ -1888,6 +2206,14 @@ export class BetaStorage {
   }
 
   public static async awardBonusPoints(memberId: string, points: number, reason: string, allowOverCap: boolean): Promise<{ success: boolean; actualPoints: number; capMsg?: string; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerAwardBonusPoints(memberId, points, reason, allowOverCap);
+      if (res.success) {
+        await this.loadOfficerRosterPage(true);
+        await this.loadOfficerAdminPage('meetingPointAwards', true);
+      }
+      return res;
+    }
     const member = this.getMemberById(memberId);
     if (!member) return { success: false, actualPoints: 0, error: 'Not found' };
     const newSub: Submission = {
@@ -1936,6 +2262,14 @@ export class BetaStorage {
   }
 
   public static async addOfficerPointsEntry(memberId: string, category: string, points: number, notes: string): Promise<{ success: boolean; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerAddPointsEntry(memberId, category, points, notes);
+      if (res.success) {
+        await this.loadOfficerRosterPage(true);
+        await this.loadOfficerAdminPage('meetingPointAwards', true);
+      }
+      return res;
+    }
     const member = this.getMemberById(memberId);
     if (!member) {
       return { success: false, error: 'Student, event, and positive points are required.' };
@@ -1979,6 +2313,24 @@ export class BetaStorage {
 
   public static async importOldTranscriptEntries(rawText: string, defaultSourceYear?: string): Promise<{ success: boolean; saved: number; review: number; duplicate: number; skipped: number; error?: string }> {
     const parsed = parseOldTranscriptImportText(rawText, defaultSourceYear);
+    if (USE_SUPABASE) {
+      const entries: OldTranscriptEntry[] = parsed.rows.map((row, idx) => ({
+        id: `old-${Date.now()}-${idx}`,
+        memberId: '',
+        studentId: row.studentId,
+        studentName: row.studentName,
+        sourceYear: row.sourceYear || defaultSourceYear || '',
+        category: row.category,
+        points: row.points,
+        notes: row.notes,
+        importedAt: new Date().toISOString(),
+        status: 'review',
+        matchedBy: 'studentId'
+      }));
+      const res = await SupabaseBackend.officerImportOldTranscriptEntries(entries);
+      if (res.success) await this.loadOfficerAdminPage('oldTranscriptEntries', true);
+      return res;
+    }
     if (parsed.rows.length === 0) {
       return { success: true, saved: 0, review: 0, duplicate: 0, skipped: 0 };
     }
@@ -2055,6 +2407,14 @@ export class BetaStorage {
   }
 
   public static async batchApproveAllPending(activityType?: ServiceActivityType): Promise<{ success: boolean; count: number; skipped: number; capped: number; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerBatchApprovePending(activityType);
+      if (res.success) {
+        await this.loadOfficerPendingSubmissions(true);
+        await this.loadOfficerRosterPage(true);
+      }
+      return res;
+    }
     const pending = localSubmissions.filter(submission =>
       submission.status === 'Pending'
       && (!activityType || resolveServiceActivityType(submission, localEvents) === activityType)
@@ -2211,6 +2571,11 @@ export class BetaStorage {
   }
 
   public static async batchRejectAllPending(notes: string): Promise<{ success: boolean; count: number; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerBatchRejectPending(notes.trim());
+      if (res.success) await this.loadOfficerPendingSubmissions(true);
+      return res;
+    }
     const pending = localSubmissions.filter(s => s.status === 'Pending');
     if (pending.length === 0) return { success: true, count: 0 };
     if (pending.length > 500) return { success: false, count: 0, error: 'Too many pending records for one safe batch. Load and process a smaller page.' };
@@ -2230,6 +2595,14 @@ export class BetaStorage {
   }
 
   public static async archiveApprovedSubmissions(subIds?: string[]): Promise<{ success: boolean; count: number; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerArchiveSubmissions(subIds);
+      if (res.success) {
+        localSubmissions = localSubmissions.map(s => (s.status !== 'Pending' && (!subIds || subIds.includes(s.id))) ? { ...s, isArchivedFromQueue: true } : s);
+        triggerChange();
+      }
+      return res;
+    }
     const approved = localSubmissions.filter(sub =>
       sub.status === 'Approved' && (!subIds || subIds.includes(sub.id)) && sub.isArchivedFromQueue !== true
     );
@@ -2250,6 +2623,14 @@ export class BetaStorage {
   }
 
   public static async unarchiveSubmissions(subIds?: string[]): Promise<{ success: boolean; count: number; error?: string }> {
+    if (USE_SUPABASE) {
+      const res = await SupabaseBackend.officerUnarchiveSubmissions(subIds);
+      if (res.success) {
+        localSubmissions = localSubmissions.map(s => (s.isArchivedFromQueue && (!subIds || subIds.includes(s.id))) ? { ...s, isArchivedFromQueue: false } : s);
+        triggerChange();
+      }
+      return res;
+    }
     const archived = localSubmissions.filter(sub =>
       sub.isArchivedFromQueue && (!subIds || subIds.includes(sub.id))
     );

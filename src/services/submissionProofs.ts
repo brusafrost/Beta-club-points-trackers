@@ -11,6 +11,7 @@ import {
   updateDoc
 } from 'firebase/firestore';
 import { db } from '../firebase';
+import { getSupabaseClient, PROOF_BUCKET, USE_SUPABASE } from '../supabase';
 import type { Submission } from '../types';
 import { ProofImageStore } from './imageStore';
 import {
@@ -22,9 +23,15 @@ import {
 export const SUBMISSION_PROOFS_COLLECTION = 'submissionProofs';
 export const MAX_PROOF_DATA_LENGTH = 250_000;
 
-export function hasSubmissionProof(submission: Pick<Submission, 'proofUrl' | 'hasProof'> | null | undefined): boolean {
+export function hasSubmissionProof(
+  submission: Pick<Submission, 'proofUrl' | 'proofPath' | 'hasProof'> | null | undefined
+): boolean {
   if (!submission) return false;
-  return Boolean(submission.hasProof || (submission.proofUrl && submission.proofUrl.trim().length > 0));
+  return Boolean(
+    submission.hasProof
+    || (submission.proofPath && submission.proofPath.trim().length > 0)
+    || (submission.proofUrl && submission.proofUrl.trim().length > 0)
+  );
 }
 
 export async function saveSubmissionProof(submissionId: string, proofUrl: string): Promise<void> {
@@ -32,6 +39,10 @@ export async function saveSubmissionProof(submissionId: string, proofUrl: string
   if (!submissionId || !trimmed) return;
   if (trimmed.length > MAX_PROOF_DATA_LENGTH) {
     throw new Error('The compressed verification image is still too large. Please choose a smaller photo.');
+  }
+  if (USE_SUPABASE) {
+    await ProofImageStore.saveProofImage(submissionId, trimmed);
+    return;
   }
   await setDoc(doc(db, SUBMISSION_PROOFS_COLLECTION, submissionId), {
     submissionId,
@@ -43,10 +54,12 @@ export async function saveSubmissionProof(submissionId: string, proofUrl: string
 
 export async function deleteSubmissionProof(submissionId: string): Promise<void> {
   if (!submissionId) return;
-  try {
-    await deleteDoc(doc(db, SUBMISSION_PROOFS_COLLECTION, submissionId));
-  } catch (error) {
-    console.warn('Could not delete detached submission proof:', error);
+  if (!USE_SUPABASE) {
+    try {
+      await deleteDoc(doc(db, SUBMISSION_PROOFS_COLLECTION, submissionId));
+    } catch (error) {
+      console.warn('Could not delete detached submission proof:', error);
+    }
   }
   await ProofImageStore.deleteProofImage(submissionId);
 }
@@ -54,15 +67,34 @@ export async function deleteSubmissionProof(submissionId: string): Promise<void>
 export async function loadSubmissionProof(submission: Submission): Promise<string> {
   if (!submission?.id) return '';
 
-  // 1. Always check IndexedDB cache first (zero Firestore reads).
-  const cached = await ProofImageStore.getProofImage(submission.id);
+  // 1. Always check IndexedDB cache first (keyed by id + proofPath + updatedAt when present).
+  const cached = await ProofImageStore.getProofImageForSubmission(submission);
   if (cached) return cached;
 
-  // 2. Fallback to legacy inline proofUrl already present on the record.
+  // 2. Fallback to legacy inline proofUrl or external https URL already present on the record.
   const inlineProof = submission.proofUrl?.trim() || '';
   if (inlineProof) {
-    await ProofImageStore.saveProofImage(submission.id, inlineProof);
+    await ProofImageStore.saveProofImageForSubmission(submission, inlineProof);
     return inlineProof;
+  }
+
+  // 3. Supabase mode: sign private Storage object URL on demand (no inline DB blobs).
+  if (USE_SUPABASE) {
+    const path = submission.proofPath?.trim() || '';
+    if (!path) return '';
+    if (/^https?:\/\//i.test(path)) {
+      await ProofImageStore.saveProofImageForSubmission(submission, path);
+      return path;
+    }
+    const client = getSupabaseClient();
+    const { data, error } = await client.storage.from(PROOF_BUCKET).createSignedUrl(path, 300);
+    if (error || !data?.signedUrl) {
+      throw new Error(
+        error?.message || 'Private proof image could not be signed. Check storage policies or signing Edge Function.'
+      );
+    }
+    await ProofImageStore.saveProofImageForSubmission(submission, data.signedUrl);
+    return data.signedUrl;
   }
 
   // 3. On-demand single-doc fetch from submissionProofs/{id}.

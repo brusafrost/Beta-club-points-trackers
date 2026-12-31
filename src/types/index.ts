@@ -14,6 +14,7 @@ export interface Member {
 }
 
 export interface DeletedMember extends Member {
+  archiveId?: string;
   deletedAt: string;
 }
 
@@ -64,12 +65,15 @@ export interface Submission {
   date: string;
   assignedTo: string;
   proofUrl: string;
+  proofPath?: string;
   hasProof?: boolean;
   status: SubmissionStatus;
   timestamp: string;
   comments?: string;
   officerNotes?: string;
   isArchivedFromQueue?: boolean;
+  memberMatchStatus?: string;
+  updatedAt?: string;
 }
 
 export interface EventItem {

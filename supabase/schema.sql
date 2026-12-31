@@ -7,6 +7,9 @@
 --   (never inside table rows), keeping egress and database size tiny.
 -- * Every migration write is idempotent so importing twice never duplicates data.
 
+-- Ensure isolated migration schema exists
+create schema if not exists beta_firebase_import;
+
 -- 1. Chapter configuration (single row with id = 'main')
 create table if not exists beta_firebase_import.app_config (
   id text primary key default 'main',
@@ -185,10 +188,16 @@ alter table beta_firebase_import.officers enable row level security;
 alter table beta_firebase_import.deleted_members enable row level security;
 alter table beta_firebase_import.audit_logs enable row level security;
 
--- Custom-schema Data API access. RLS remains enabled and no user policies are created.
-grant usage on schema beta_firebase_import to anon, authenticated, service_role;
-grant all on all tables in schema beta_firebase_import to anon, authenticated, service_role;
-alter default privileges for role postgres in schema beta_firebase_import
-  grant all on tables to anon, authenticated, service_role;
 alter table beta_firebase_import.app_migrations enable row level security;
 alter table beta_firebase_import.public_directory enable row level security;
+
+-- Least-privilege schema grants: anon/authenticated get NO direct table access.
+-- All browser reads and writes flow through SECURITY DEFINER RPCs in supabase/security-and-rpcs.sql.
+revoke all on all tables in schema beta_firebase_import from anon, authenticated;
+alter default privileges for role postgres in schema beta_firebase_import
+  revoke all on tables from anon, authenticated;
+grant usage on schema beta_firebase_import to anon, authenticated, service_role;
+grant all on all tables in schema beta_firebase_import to service_role;
+alter default privileges for role postgres in schema beta_firebase_import
+  grant all on tables to service_role;
+

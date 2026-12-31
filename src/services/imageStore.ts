@@ -103,6 +103,33 @@ class ImageStore {
     }
     return { usageMB: '< 1 MB', quotaMB: 'Unlimited (IndexedDB)', percent: '< 1%' };
   }
+  public buildProofCacheKey(id: string, proofPath?: string, updatedAt?: string): string {
+    const safeId = (id || '').trim();
+    const safePath = (proofPath || '').trim();
+    const safeUpdated = (updatedAt || '').trim();
+    if (!safePath && !safeUpdated) return safeId;
+    return `${safeId}::${safePath}::${safeUpdated}`;
+  }
+
+  public async saveProofImageForSubmission(
+    submission: { id: string; proofPath?: string; updatedAt?: string },
+    data: string
+  ): Promise<void> {
+    const key = this.buildProofCacheKey(submission.id, submission.proofPath, submission.updatedAt);
+    await this.saveProofImage(key, data);
+  }
+
+  public async getProofImageForSubmission(
+    submission: { id: string; proofPath?: string; updatedAt?: string }
+  ): Promise<string | null> {
+    const key = this.buildProofCacheKey(submission.id, submission.proofPath, submission.updatedAt);
+    const exact = await this.getProofImage(key);
+    if (exact) return exact;
+    // Fallback to legacy id-only key when no proofPath/updatedAt is present (Firebase mode).
+    if (!submission.proofPath && !submission.updatedAt) return null;
+    return null;
+  }
 }
 
 export const ProofImageStore = new ImageStore();
+

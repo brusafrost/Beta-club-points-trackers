@@ -14,10 +14,14 @@
     "rebuild:public-directory": "tsx scripts/rebuild-public-directory.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test:firestore-query-cap": "npx --yes firebase-tools@14.17.0 emulators:exec --only firestore --project demo-beta-club \"tsx test_firestore_query_cap.ts\""
+    "test:firestore-query-cap": "npx --yes firebase-tools@14.17.0 emulators:exec --only firestore --project demo-beta-club \"tsx test_firestore_query_cap.ts\"",
+    "backup:firebase": "tsx scripts/export-firebase-backup.ts",
+    "import:supabase": "tsx scripts/import-to-supabase.ts",
+    "verify:supabase": "tsx scripts/verify-supabase-migration.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@supabase/supabase-js": "^2.121.0",
     "@tailwindcss/vite": "^4.1.14",
     "@vitejs/plugin-react": "^5.0.4",
     "archiver": "^8.0.0",
