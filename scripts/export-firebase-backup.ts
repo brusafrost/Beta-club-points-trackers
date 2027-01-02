@@ -15,7 +15,7 @@ import {
 import { db } from '../src/firebase.ts';
 
 const PAGE_SIZE = 25;
-const SUBMISSIONS_PAGE_SIZE = 10;
+const SUBMISSIONS_PAGE_SIZE = 5;
 const COLLECTIONS = [
   'members',
   'submissions',
@@ -54,6 +54,11 @@ function isQuotaError(error: unknown): boolean {
   const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
   const msg = error instanceof Error ? error.message : String(error);
   return code === 'resource-exhausted' || /resource[_-]?exhausted|quota exceeded|429/i.test(msg);
+}
+
+function isDailyQuotaError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /free daily|daily read|per day/i.test(msg);
 }
 
 function saveCheckpoint(state: BackupState, filePath = CHECKPOINT_PATH): void {
@@ -101,6 +106,8 @@ async function exportCollectionIncrementally(name: BackupCollection, state: Back
   let rows: DocRecord[] = state.collections[name] || [];
 
   const pageSize = name === 'submissions' ? SUBMISSIONS_PAGE_SIZE : PAGE_SIZE;
+  const pageDelayMs = name === 'submissions' ? 1500 : 120;
+  let consecutiveRetries = 0;
 
   while (true) {
     let q = query(collection(db, name), orderBy(documentId()), limit(pageSize));
@@ -109,10 +116,21 @@ async function exportCollectionIncrementally(name: BackupCollection, state: Back
     let snap;
     try {
       snap = await getDocs(q);
+      consecutiveRetries = 0;
     } catch (error) {
       if (isQuotaError(error)) {
+        const rawMsg = error instanceof Error ? error.message : String(error);
+        if (!isDailyQuotaError(error) && consecutiveRetries < 4) {
+          const waitSec = 15 * Math.pow(2, consecutiveRetries); // 15s, 30s, 60s, 120s
+          consecutiveRetries += 1;
+          console.warn(
+            `\n  Temporary burst limit during ${name} at ${rows.length} records (${rawMsg}). Waiting ${waitSec}s and retrying (${consecutiveRetries}/4)...`
+          );
+          await pause(waitSec * 1000);
+          continue;
+        }
         state.partial = true;
-        state.stoppedReason = `Quota exhausted during ${name} after ${rows.length} records.`;
+        state.stoppedReason = `Quota exhausted during ${name} after ${rows.length} records: ${rawMsg}`;
         state.collections[name] = rows;
         state.cursors[name] = cursor;
         saveCheckpoint(state);
@@ -135,13 +153,17 @@ async function exportCollectionIncrementally(name: BackupCollection, state: Back
     state.cursors[name] = cursor;
     saveCheckpoint(state);
 
+    if (name === 'submissions') {
+      console.log(`  submissions progress: ${rows.length} saved...`);
+    }
+
     if (snap.size < pageSize) {
       state.completedCollections.push(name);
       saveCheckpoint(state);
       console.log(`  ${name}: ${rows.length} records (complete)`);
       return true;
     }
-    await pause(80);
+    await pause(pageDelayMs);
   }
 }
 
